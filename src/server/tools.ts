@@ -13,7 +13,7 @@ import { finalizeTerminal, notifyEscalations, pendingEscalations, statusOf, toas
 import { abortSessions, advance, afterRunChange, isInheritModel, parseModelRef, pumpChildren } from "./scheduler"
 import { GATE_SEVERITIES, TERMINAL, isAcceptedTerminal, isSettled } from "../shared.ts"
 import { effectiveShellPolicy, effectiveWatchdogMs, lockKey, shellRuns, watchdogs, withLock } from "./state"
-import { artifactRefResolves, bindSession, boundRunsIn, constraintsDoc, lookupSlugs, readCommands, readRefusals, readState, requireState, resolveSlug, saveState, specSize, worktreeSlugs, writeJsonAtomic, writeRequirements } from "./store"
+import { artifactRefResolves, bindSession, boundRunsIn, constraintsDoc, lookupSlugs, readCommands, readRefusals, readState, requireState, resolveSlug, saveState, specSize, stateDamage, worktreeSlugs, writeJsonAtomic, writeRequirements } from "./store"
 
 // Tool definitions stay plain `{ description, args, execute }`; the V2 setup registers them
 // through the tool transform (args convert to JSON Schema there). `execute` receives the parsed
@@ -151,6 +151,9 @@ const DESIGN_START = tool({
     return withLock(lockKey(ctx.directory, "@effort:" + slug), async () => {
       const existing = await readState(ctx.directory, slug)
       if (existing) return JSON.stringify({ ok: false, error: `Run '${slug}' already exists.`, status: statusOf(existing) }, null, 2)
+      // A damaged state file is never written over: it may still be recovered by hand.
+      const damage = await stateDamage(ctx.directory, slug)
+      if (damage) return JSON.stringify({ ok: false, error: `A damaged state file is at ${damage.file} (${damage.reason}). It was left as it is; move it aside to start a run under this slug.` }, null, 2)
       const state = newState(slug, args.system, ctx.sessionID, args.preset || args.mode)
       const { problems, warnings } = applyConfig(state, args)
       if (problems.length) return JSON.stringify({ ok: false, error: problems[0], problems }, null, 2)
@@ -898,7 +901,14 @@ const DESIGN_LIST = tool({
     const all: any[] = []
     for (const slug of await worktreeSlugs(ctx.directory)) {
       const st = await readState(ctx.directory, slug)
-      if (!st) continue
+      if (!st) {
+        // A run whose state cannot be read is still on disk. It is listed, with the reason.
+        const damage = await stateDamage(ctx.directory, slug)
+        if (damage) {
+          all.push({ slug, damaged: true, state_file: damage.file, reason: damage.reason, parent_slug: null, updated_at: (await fs.stat(damage.file)).mtime.toISOString() })
+        }
+        continue
+      }
       all.push({
         slug,
         system: st.system,

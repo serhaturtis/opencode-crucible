@@ -7,7 +7,7 @@ import { designDir, relDesignDir } from "../paths.ts"
 import { notify, notifyEscalations, promptReferee } from "./reporting"
 import { TERMINAL, isAcceptedTerminal, isSettled } from "../shared.ts"
 import { withLock } from "./state"
-import { lockForRun, readState, saveState, writeJsonAtomic, writeRequirements } from "./store"
+import { lockForRun, readState, saveState, stateDamage, writeJsonAtomic, writeRequirements } from "./store"
 
 // Merge a child requirement's system_reqs into the root's traceability (caller holds the lock).
 export async function mergeRootTraceability(dir: string, childState: any, item: any) {
@@ -301,6 +301,12 @@ export async function refreshDecomposition(dir: string, slug: string) {
 // Create the subsystem runs and persist the root (caller starts the pump).
 export async function ingestDecomposition(dir: string, slug: string, state: any, manifest: any, existing: boolean) {
   const subs = (manifest.subsystems || []).map((s: any) => ({ ...s, slug: `${slugify(slug)}--${slugify(s.name)}` }))
+  // Before anything is created: a subsystem run whose state file is damaged is never written over.
+  for (const s of subs) {
+    if (await readState(dir, s.slug)) continue
+    const damage = await stateDamage(dir, s.slug)
+    if (damage) throw new Error(`Subsystem run '${s.slug}' has a damaged state file (${damage.file}: ${damage.reason}). It was left as it is; move it aside before decomposing.`)
+  }
   // Subsystem runs live next to their root (which may be under a nested root).
   const siblingsDir = path.dirname(designDir(dir, slug))
   for (const s of subs) {

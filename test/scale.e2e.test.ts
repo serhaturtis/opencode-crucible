@@ -7,10 +7,18 @@ import { existsSync } from "node:fs"
 import { createHash } from "node:crypto"
 
 // End-to-end plugin tests with a fake V2 plugin context and a temp worktree (no opencode, no live agents).
+// Everything a test or the plugin writes outside the worktrees goes under one private temporary
+// root, removed at the end: the plugin's data directory, and its per-run scratch directories, which
+// otherwise stayed behind in the shared temp directory after every run of the suite.
+const systemTmp = os.tmpdir()
+const tmpRoot = await fs.mkdtemp(path.join(systemTmp, "crucible-tests-"))
+process.env.TMPDIR = tmpRoot
 const dataHome = await fs.mkdtemp(path.join(os.tmpdir(), "crucible-data-"))
 process.env.XDG_DATA_HOME = dataHome
 afterAll(async () => {
-  await fs.rm(dataHome, { recursive: true, force: true })
+  // Put the system directory back: other test files run in this process afterwards.
+  process.env.TMPDIR = systemTmp
+  await fs.rm(tmpRoot, { recursive: true, force: true })
 })
 
 const serverModule = await import("../src/server")
@@ -1849,7 +1857,7 @@ test("dispatched agents are held to their role's tools and files", async () => {
     expect((await edit(architect, "docs/design/role/03-architecture.md")).effect).toBe("allow")
     expect((await edit(architect, "src/app.ts")).message).toMatch(/own run directory/)
     expect((await edit(falsifier, "README.md")).message).toMatch(/own run directory/)
-    expect((await edit(architect, "/tmp/opencode/scratch.py")).effect).toBe("allow")
+    expect((await edit(architect, path.join(os.tmpdir(), "opencode", "scratch.py"))).effect).toBe("allow")
     // A patch touching a protected file is denied; the check is per resource.
     expect((await edit(falsifier, "docs/design/role/05-risks.md")).message).toMatch(/Falsifier never edits/)
     const shell = async (sessionID: string, command: string) => {
@@ -3376,6 +3384,110 @@ test("the edit guard decides on the file reached: a hardlink to the state, a sym
     await fs.rm(inside("notes.txt"), { force: true })
     await fs.writeFile(inside("notes.txt"), "own\n")
     expect((await decide(childOf, inside("notes.txt"))).effect).toBe("allow")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("the plugin's per-run scratch lives under the tests' own temporary root, not the shared one", async () => {
+  // Every run of the suite used to leave its scratch directories in the system temp directory.
+  const { runScratch } = await import("../src/server/guards")
+  const { dir, hooks, call } = await harness()
+  try {
+    await readyRun(call, "tidy")
+    await call("design_dispatch", { slug: "tidy" })
+    expect(runScratch("tidy").startsWith(tmpRoot)).toBe(true)
+    expect(existsSync(runScratch("tidy"))).toBe(true)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("a run whose state file is damaged is listed as damaged, said so by every tool, and never written over", async () => {
+  // An independent review showed a run vanishing from every listing when its state file could not
+  // be parsed: the file was renamed away on the first read.
+  const { dir, hooks, call, j } = await harness()
+  const errorOf = async (name: string, args: any) => {
+    try {
+      await call(name, args)
+      return ""
+    } catch (e: any) {
+      return String(e?.message || e)
+    }
+  }
+  try {
+    await readyRun(call, "hurt")
+    await readyRun(call, "whole")
+    const file = path.join(dir, "docs", "design", "hurt", ".crucible", "state.json")
+    const bytes = "{ this is no longer json"
+    await fs.writeFile(file, bytes)
+    // Listed, with the reason, and not dropped.
+    const list = j(await call("design_list", {}))
+    expect(list.runs.map((r: any) => r.slug).sort()).toEqual(["hurt", "whole"])
+    expect(list.runs.find((r: any) => r.slug === "hurt")).toMatchObject({ slug: "hurt", damaged: true })
+    expect(list.runs.find((r: any) => r.slug === "hurt").reason).toContain("not valid JSON")
+    // Every tool that needs the state says what is wrong with the file.
+    for (const [name, args] of [["design_status", { slug: "hurt" }], ["design_dispatch", { slug: "hurt" }], ["design_pause", { slug: "hurt" }], ["design_config", { slug: "hurt" }]] as const) {
+      expect(await errorOf(name, args)).toContain("state of run 'hurt' is damaged")
+    }
+    // Nothing is started over it, and it is exactly as it was found.
+    const again = j(await call("design_start", { system: "Again", brief: "b", slug: "hurt" }))
+    expect(again.ok).toBe(false)
+    expect(again.error).toContain("damaged state file")
+    expect(await fs.readFile(file, "utf8")).toBe(bytes)
+    expect((await fs.readdir(path.dirname(file))).filter((n) => n.startsWith("state.json"))).toEqual(["state.json"])
+    // An empty file is damaged too.
+    await fs.writeFile(file, "")
+    expect(j(await call("design_list", {})).runs.find((r: any) => r.slug === "hurt").reason).toBe("the file is empty")
+    // Moved aside, the slug is free again; the healthy run was never touched.
+    await fs.rename(file, `${file}.corrupt`)
+    expect(j(await call("design_start", { system: "Again", brief: "b", slug: "hurt" })).ok).toBe(true)
+    expect(j(await call("design_status", { slug: "whole" })).slug).toBe("whole")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("decomposition creates no subsystem over a damaged state file", async () => {
+  const { dir, hooks, call } = await harness()
+  try {
+    await call("design_start", { system: "Pair", brief: "b", slug: "pairdmg", mode: "fast", decompose: true, max_parallel: 2 })
+    await call("design_add_requirement", { slug: "pairdmg", text: "System req", priority: "must" })
+    await call("design_confirm_requirements", { slug: "pairdmg" })
+    await call("design_respond", { slug: "pairdmg", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await call("design_begin_round", { slug: "pairdmg" })
+    await call("design_submit_verdict", { slug: "pairdmg", verdict_json: cleanVerdict(1, fullCov) })
+    await call("design_respond", { slug: "pairdmg", response_json: JSON.stringify({ round: 1, design_revision: "v2", responses: [] }) })
+    expect((await readState(dir, "pairdmg")).phase).toBe("awaiting_decomposition")
+    // A subsystem run's state file that cannot be read already sits where the manifest would put it.
+    const file = path.join(dir, "docs", "design", "pairdmg--a", ".crucible", "state.json")
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, "{ no longer")
+    const manifest = {
+      system_slug: "pairdmg",
+      version: 1,
+      max_parallel: 2,
+      subsystems: ["a", "b"].map((name) => ({ name, namespace: name.toUpperCase(), title: name, required: true, depends_on: [], domains: [], mode: "fast", requirements: [{ id: `${name.toUpperCase()}-R-001`, text: "subsystem req", priority: "must", system_reqs: ["R-001"] }], provides: [], requires: [] })),
+      interfaces: [],
+      traceability: [{ system_req: "R-001", subsystems: ["a", "b"], subsystem_reqs: ["A-R-001", "B-R-001"] }],
+    }
+    let error = ""
+    try {
+      await call("design_decompose", { slug: "pairdmg", decomposition_json: JSON.stringify(manifest) })
+    } catch (e: any) {
+      error = String(e?.message || e)
+    }
+    expect(error).toContain("Subsystem run 'pairdmg--a' has a damaged state file")
+    expect(await fs.readFile(file, "utf8")).toBe("{ no longer")
+    expect(existsSync(path.join(dir, "docs", "design", "pairdmg--b"))).toBe(false)
+    expect((await readState(dir, "pairdmg")).subsystems).toEqual([])
+    // Moved aside, the same manifest is ingested.
+    await fs.rm(file)
+    await call("design_decompose", { slug: "pairdmg", decomposition_json: JSON.stringify(manifest) })
+    expect((await readState(dir, "pairdmg")).subsystems.map((s: any) => s.slug).sort()).toEqual(["pairdmg--a", "pairdmg--b"])
   } finally {
     await hooks.dispose?.()
     await fs.rm(dir, { recursive: true, force: true })

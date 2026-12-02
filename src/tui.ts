@@ -1,13 +1,14 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { createElement, insert, setProp } from "@opentui/solid"
 import { createEffect, createSignal, onCleanup } from "solid-js"
-import { closeSync, fstatSync, openSync, readFileSync, readdirSync, readSync, statSync, type BigIntStats } from "node:fs"
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, readSync, statSync, type BigIntStats } from "node:fs"
 import { join } from "node:path"
 import { designRoots, notificationsFile, registryFile } from "./paths.ts"
 import {
   SPINNER,
   commonPrefix,
   currentEffort,
+  damagedRun,
   effortLead,
   groupEfforts,
   isVisible,
@@ -153,8 +154,8 @@ function runs(directory: string): Run[] {
     for (const slug of slugs) {
       const file = runStateFile(root, slug)
       const state = readJsonCached(file)
-      if (!state || typeof state !== "object" || Array.isArray(state)) continue
-      out.push({ slug, state, mtime: fileCache.get(file)?.mtimeMs ?? 0 })
+      if (state && typeof state === "object" && !Array.isArray(state)) out.push({ slug, state, mtime: fileCache.get(file)?.mtimeMs ?? 0 })
+      else if (existsSync(file)) out.push(damagedRun(slug, fileCache.get(file)?.mtimeMs ?? 0))
     }
   }
   return out

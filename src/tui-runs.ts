@@ -4,7 +4,14 @@ import { ACCEPTED_TERMINAL, TERMINAL, allEscalations, isGating, isPendingEscalat
 
 export { TERMINAL }
 
-export type Run = { slug: string; state: any; mtime: number }
+export type Run = { slug: string; state: any; mtime: number; damaged?: boolean }
+
+// A run whose state file is there but cannot be read. It stays in the sidebar as damaged: the
+// file is kept where it is (the server never writes over it), and a run that quietly vanished
+// would leave its design directory unexplained.
+export function damagedRun(slug: string, mtime = 0): Run {
+  return { slug, state: { slug, phase: "damaged", round: 0, design_revision: "?", open_findings: [], escalations: [], paused: false }, mtime, damaged: true }
+}
 
 export type Effort = {
   root: string
@@ -199,6 +206,7 @@ export function activity(s: any, frame: string, now = Date.now(), stallMs = 10 *
 }
 
 export function summary(run: Run, frame: string, now = Date.now(), stallMs = 10 * 60 * 1000) {
+  if (run.damaged) return { head: "✗ damaged", detail: "state file unreadable · design files intact" }
   const s = run.state
   const a = activity(s, frame, now, stallMs)
   const findings: any[] = Array.isArray(s.open_findings) ? s.open_findings : []
@@ -231,12 +239,14 @@ export function sidebarLines(d: SidebarData, frame: string, now = Date.now(), st
     d.prefix,
   )
   const status = (run: Run) => {
+    if (run.damaged) return "damaged"
     const a = activity(run.state, frame, now, stallMs)
     const phase = String(run.state.phase || "?")
     return a.label === phase ? phase : `${phase} · ${a.label}`
   }
   const compactStatus = (run: Run) => {
     const s = run.state
+    if (run.damaged) return "damaged"
     if (needsYou(s)) return "needs you"
     if (deliveryPending(s)) return "delivery pending"
     if (s.paused) return "paused"
@@ -250,6 +260,7 @@ export function sidebarLines(d: SidebarData, frame: string, now = Date.now(), st
   }
   const metrics = (run: Run) => {
     const s = run.state
+    if (run.damaged) return ["state file unreadable"]
     const base = Number(s.integration_base_round) > 0 ? Number(s.integration_base_round) : 0
     const round = `${base ? "int " : ""}${s.round == null ? "?" : s.round - base}/${s.budgets?.max_rounds ?? "?"}`
     const open = (Array.isArray(s.open_findings) ? s.open_findings : []).filter(

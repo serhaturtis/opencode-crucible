@@ -178,13 +178,33 @@ export async function readState(dir: string, slug: string) {
     return null
   }
   try {
-    return migrate(JSON.parse(raw))
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+    return migrate(parsed)
   } catch {
-    try {
-      await fs.rename(file, `${file}.corrupt.${Date.now()}`)
-    } catch {
-    }
+    // Left where it is and reported (stateDamage). It used to be renamed away here, on the first
+    // read, and with the file the run vanished from every listing.
     return null
+  }
+}
+
+// A run whose state file is there but cannot be read: the file, and what is wrong with it. Null for
+// a run whose state is readable, and for one that is not on disk at all.
+export async function stateDamage(dir: string, slug: string): Promise<{ file: string; reason: string } | null> {
+  const file = stateFile(dir, slug)
+  let raw: string
+  try {
+    raw = await fs.readFile(file, "utf8")
+  } catch {
+    return null
+  }
+  if (await readState(dir, slug)) return null
+  if (!raw.trim()) return { file, reason: "the file is empty" }
+  try {
+    JSON.parse(raw)
+    return { file, reason: "the file is not a run state" }
+  } catch (error: any) {
+    return { file, reason: `not valid JSON (${String(error?.message || error).slice(0, 160)})` }
   }
 }
 
@@ -415,8 +435,20 @@ export async function requireState(dir: string, explicit: string | undefined, se
   const slug = await resolveSlug(dir, explicit, sessionID)
   if (!slug) throw new Error("No active Crucible run for this session. Call design_start first.")
   const state = await readState(dir, slug)
-  if (!state) throw new Error(`No run state found for slug '${slug}'.`)
+  if (!state) throw await unreadableState(dir, slug)
   return { slug, state }
+}
+
+// What to say when a run's state cannot be read. A damaged file is named, with what is wrong with
+// it: nothing else will say so, and the run must not look as if it had simply gone.
+export async function unreadableState(dir: string, slug: string): Promise<Error> {
+  const damage = await stateDamage(dir, slug)
+  if (damage) {
+    return new Error(
+      `The state of run '${slug}' is damaged and was left as it is (${damage.file}: ${damage.reason}). Its design files are intact and design_list shows it as damaged; move that file aside to start a run under this slug again.`,
+    )
+  }
+  return new Error(`No run state found for slug '${slug}'.`)
 }
 
 // One lock per effort (root plus children), so there is no lock nesting.

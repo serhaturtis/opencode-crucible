@@ -74,6 +74,10 @@ child sessions and reports. Other forms:
 /crucible config            a run's settings
 ```
 
+A run whose state file cannot be read is listed as `damaged`, with the reason, and shown so in the
+sidebar. The file is left as it is and nothing is written over it; move it aside to start a run
+under that slug again.
+
 A run can also **decompose**: once the root design is clean, the Architect splits it into subsystem
 runs with namespaced requirements, traced back to the system's; the plugin runs them in dependency
 order and the root then reviews their integration.

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   commonPrefix,
   currentEffort,
+  damagedRun,
   displayName,
   labelsFor,
   sidebarLines,
@@ -10,6 +11,7 @@ import {
   effortLead,
   groupEfforts,
   inactivityWindow,
+  isTerminal,
   isVisible,
   needsYou,
   partitionEfforts,
@@ -250,5 +252,17 @@ describe("crucible sidebar text", () => {
     const lines = sidebarLines({ cur: null, currentRoot: null, efforts: groupEfforts(runs), hidden: 0, prefix: strip }, "·", NOW)
     expect(lines[1]).toBe("├─ a")
     expect(lines[4]).toBe("└─ b")
+  })
+})
+
+describe("a run whose state file cannot be read", () => {
+  test("is shown as damaged, counts as live, and leads its effort", () => {
+    // It used to be dropped from the sidebar, and from every listing, the moment it was read.
+    const hurt = damagedRun("hurt", 5)
+    expect(isTerminal(hurt)).toBe(false)
+    const effort = groupEfforts([hurt])[0]
+    expect(isVisible(effort, null, {})).toBe(true)
+    expect(effortLead(effort)).toBe(hurt)
+    expect(summary(hurt, "")).toEqual({ head: "✗ damaged", detail: "state file unreadable · design files intact" })
   })
 })

@@ -8,7 +8,7 @@ import { promisify } from "node:util"
 import { createHash } from "node:crypto"
 import { SHELL_OUTPUT_CAP, shellKey, shellOriginals, shellRuns, withLock } from "./state"
 import { evidenceProblem, normalizeSlug } from "../core.ts"
-import { appendCommand, appendRefusal, boundRunsIn, lockForRun, readState, resolveSlug, resolveSlugStrict } from "./store"
+import { appendCommand, appendRefusal, boundRunsIn, lockForRun, readState, resolveSlug, resolveSlugStrict, unreadableState } from "./store"
 
 // Extract the text output and exit code from a V2 shell tool result.
 export function shellResult(result: any): { output: string; exit: number | null } {
@@ -159,7 +159,7 @@ export async function lockedState(
   if (access) await assertCaller(dir, sessionID, access.tool, access.roles, slug)
   return withLock(await lockForRun(dir, slug), async () => {
     const state = await readState(dir, slug)
-    if (!state) throw new Error(`No run state found for slug '${slug}'.`)
+    if (!state) throw await unreadableState(dir, slug)
     return fn(slug, state)
   })
 }

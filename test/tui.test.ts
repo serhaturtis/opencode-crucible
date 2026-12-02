@@ -7,10 +7,15 @@ import { renameSync } from "node:fs"
 // The TUI plugin runs under plain Bun too (its only runtime deps are the Solid host libraries), so
 // its file handling can be exercised for real; only the rendering is left out.
 process.env.CRUCIBLE_TUI_POLL_MS = "15"
+// One private temporary root for this file, removed at the end (see scale.e2e.test.ts).
+const systemTmp = os.tmpdir()
+const tmpRoot = await fs.mkdtemp(join(systemTmp, "crucible-tui-tests-"))
+process.env.TMPDIR = tmpRoot
 const dataHome = await fs.mkdtemp(join(os.tmpdir(), "crucible-tui-data-"))
 process.env.XDG_DATA_HOME = dataHome
 afterAll(async () => {
-  await fs.rm(dataHome, { recursive: true, force: true })
+  process.env.TMPDIR = systemTmp
+  await fs.rm(tmpRoot, { recursive: true, force: true })
 })
 const tuiModule = await import("../src/tui")
 const tui = tuiModule.default
