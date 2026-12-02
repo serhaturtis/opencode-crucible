@@ -13,6 +13,8 @@ import {
   isSettled,
   pendingEscalationsOf,
 } from "./shared.ts"
+import { SHELLS, base as baseName, eachList, eachPipeline, eachSimple, parse, resolve, run as programOf, scripts } from "./shell.ts"
+import type { Item, List, Pipeline, Run, Simple, Word } from "./shell.ts"
 
 // Shared with the TUI (which loads it as source); re-exported so that `core` remains the rules
 // engine's single entry point.
@@ -57,58 +59,9 @@ export const PRIORITIES = new Set(["must", "should", "could", "wont"])
 export const PRESETS = ["fast", "standard", "deep", "exhaustive"]
 export const REQUIRED_DIMENSIONS = ["requirements", "security", "scale", "cost", "operability", "failure", "data", "evolvability"]
 
-// Quoted text blanked to empty quotes, so a quoted word is never read as a program or an operator.
-const unquote = (text: string) => text.replace(/"[^"]*"|'[^']*'/g, '""')
-
-// The simple commands of a shell line, each as the program it runs and the words after it: past
-// wrappers (sudo and its options, env and its assignments, cd, xargs…) and any directory prefix.
-// Lexical on purpose, since this feeds a guard and not a parser: quoted text is blanked first, so a
-// quoted word is never mistaken for a program, and a command substitution is still seen as a command.
-export function simpleCommands(command: string): Array<{ program: string; words: string[] }> {
-  const out: Array<{ program: string; words: string[] }> = []
-  for (const simple of unquote(String(command ?? "")).split(/[\n;&|(){}`]+/)) {
-    const words = simple.trim().split(/\s+/).filter(Boolean)
-    let i = 0
-    while (i < words.length) {
-      const word = words[i]
-      if (/^[A-Za-z_]\w*=/.test(word)) {
-        i++ // VAR=value cmd
-        continue
-      }
-      if (word === "cd") {
-        i += 2 // cd <dir> cmd
-        continue
-      }
-      const valued = WRAPPER_OPTIONS_WITH_VALUE[word]
-      if (valued || WRAPPERS.has(word)) {
-        i++
-        while (i < words.length) {
-          const next = words[i]
-          if (valued?.test(next)) i += 2
-          else if (next.startsWith("-")) i++
-          else if (word === "env" && /^[A-Za-z_]\w*=/.test(next)) i++
-          else break
-        }
-        continue
-      }
-      break
-    }
-    if (i < words.length) out.push({ program: words[i].replace(/^.*\//, ""), words: words.slice(i + 1) })
-  }
-  return out
-}
-const WRAPPERS = new Set(["sudo", "doas", "env", "time", "nohup", "exec", "command", "builtin", "nice", "ionice", "strace", "ltrace", "xargs"])
-// Options of those wrappers that take the next word as their value (`sudo -u root shutdown`).
-const WRAPPER_OPTIONS_WITH_VALUE: Record<string, RegExp> = {
-  sudo: /^-(u|g|h|p|C|r|t|T|D|U|P|R)$/,
-  doas: /^-(u|C)$/,
-  env: /^(-u|--unset|-C|--chdir|-S|--split-string)$/,
-  time: /^(-o|--output|-f|--format)$/,
-  nice: /^(-n|--adjustment)$/,
-  ionice: /^(-c|-n|-p|--class|--classdata|--pid)$/,
-  strace: /^(-o|-e|-p|-s|--output|--expr|--pid|--string)$/,
-  xargs: /^(-I|-n|-P|-s|-L|-d|-E|-a)$/,
-}
+// How a guard reads the place a command runs in: the variables the host sets for the agent, and the
+// directories that are its own, where removing a tree is ordinary housekeeping.
+export type GuardEnv = { vars?: Record<string, string>; own?: string[] }
 
 // System tools that take the machine or a disk down. Matched only as the program of a simple
 // command, so reading about them (`grep -rn shutdown docs/`, `ls .git hooks`) is never refused.
@@ -117,54 +70,85 @@ const SYSTEMCTL_TARGETS = new Set(["reboot", "poweroff", "halt", "suspend", "hib
 // Programs that destroy, used for what `find -exec` runs.
 const DESTRUCTIVE_PROGRAMS = new Set(["rm", "rmdir", "mv", "chmod", "chown", "shred", "truncate", "dd", "mkfs", "mkswap", "wipefs"])
 const BLOCK_DEVICE = String.raw`(?:sd|nvme|vd|mmcblk|xvd|hd)`
-const REMOTE_SHELL = String.raw`(?:curl|wget)\b`
-const SHELL_WORD = String.raw`(?:(?:sudo|doas)\s+)?(?:(?:ba|z|da|k|c|tc|fi)?sh)\b`
+const DOWNLOADERS = new Set(["curl", "wget"])
+const CODE_RUNNERS = new Set([...SHELLS, "eval", "source", "."])
+const FORK_BOMB = /:\(\)\s*\{.*\};:/
+const STATE_DIR = ".crucible"
 
-// Commands refused in Crucible child sessions (provenance guard, not a sandbox). Those that depend
-// on where a word stands are decided by the program of a simple command, in destructiveReason().
-export const DESTRUCTIVE = [
-  /\brm\s+(-{1,2}[a-z-]*\s+)*\//i, // rm -rf /, rm --no-preserve-root /...
-  /\brm\s+(-{1,2}[a-z-]*\s+)*\*/i, // rm -rf *
-  /\brm\s+(-{1,2}[a-z-]*\s+)*["']?(~|\$HOME|\$\{HOME\})/i, // rm -rf ~ / $HOME / "$HOME"
-  // rm of a repository's own directory, at any depth or through a variable: `rm -rf ../../.git`.
-  /\brm\s+(?:-{1,2}[\w-]+\s+)*["']?(?:\S*\/)?\.git(?:[/"'*\s;&|)]|$)/i,
-  /\bdd\s+if=/i,
-  new RegExp(String.raw`\bdd\b[^\n]*\bof=/dev/` + BLOCK_DEVICE, "i"),
-  new RegExp(String.raw`>\s*/dev/` + BLOCK_DEVICE, "i"),
-  /\bchmod\s+-R\s+777\s+\//i,
-  /\bchown\s+-R\s+[^\s]+\s+\//i,
-  new RegExp(REMOTE_SHELL + String.raw`[^|]*\|\s*` + SHELL_WORD, "i"), // curl ... | sh
-  new RegExp(String.raw`\b` + SHELL_WORD + String.raw`\s+<\(\s*` + REMOTE_SHELL, "i"), // bash <(curl ...)
-  new RegExp(String.raw`\beval\s+["']?\$\(\s*` + REMOTE_SHELL, "i"), // eval "$(curl ...)"
-  /\brm\s+(-{1,2}[a-z-]*\s+)*["']?\.\.?\/?["']?(\s|$)/i, // rm -rf . / ./ / .. / ../
-  /:\(\)\s*\{.*\};:/,
-]
-
-// Why a command is refused in a child session, or null when it is allowed.
-export function destructiveReason(command: string): string | null {
-  const cmd = String(command || "")
-  if (DESTRUCTIVE.some((re) => re.test(cmd))) return "a destructive command"
-  for (const { program, words } of simpleCommands(cmd)) {
-    if (SYSTEM_TOOLS.test(program)) return `${program} takes the machine or a disk down`
-    if (program === "systemctl" && words.some((w) => SYSTEMCTL_TARGETS.has(w))) return "systemctl would stop or restart the machine"
-    if (program === "find") {
-      // What find runs on its matches, or removing them outright.
-      const executed = words.flatMap((w, i) => (w === "-exec" || w === "-execdir" ? [words[i + 1] ?? ""] : []))
-      if (words.includes("-delete") || executed.some((prog) => DESTRUCTIVE_PROGRAMS.has(prog.replace(/^.*\//, "")))) return "find removes or rewrites what it matches"
-    }
-    if (program === "truncate" && words.some((w, i) => (w === "-s" && words[i + 1] === "0") || /^-s0$/.test(w) || w === "--size=0")) {
-      return "truncate -s 0 empties a file"
-    }
+// A path as a guard reads it: every variable it names expanded, `.` dropped and `..` resolved where
+// that is lexical. `own` is one of the agent's own directories, `home` starts at `~`, and `unknown`
+// begins with a variable nobody assigned.
+type Place = { kind: "own" | "home" | "absolute" | "relative" | "unknown"; segments: string[]; raw: string }
+function place(word: string, vars: Record<string, string>, own: string[]): Place {
+  const { text, unknown } = resolve(word, vars)
+  if (unknown && text.startsWith("$")) return { kind: "unknown", segments: [], raw: text }
+  const segments = lexical(text)
+  // Containment is decided on the resolved path: `$SCRATCH/../r2` is not inside the scratch directory.
+  const absolute = text.startsWith("/") ? "/" + segments.join("/") : ""
+  const inOwn = own.filter(Boolean).some((root) => {
+    const r = "/" + lexical(root).join("/")
+    return absolute === r || absolute.startsWith(r.replace(/\/$/, "") + "/")
+  })
+  return { kind: inOwn ? "own" : text.startsWith("~") ? "home" : text.startsWith("/") ? "absolute" : "relative", segments, raw: text }
+}
+// The segments of a path: empty ones and `.` dropped, `..` resolved where an earlier segment can absorb it.
+function lexical(text: string): string[] {
+  const segments: string[] = []
+  for (const part of text.split("/")) {
+    if (part === "" || part === ".") continue
+    if (part === ".." && segments.length && segments.at(-1) !== "..") segments.pop()
+    else segments.push(part)
   }
-  if (changesGit(cmd)) return "a repository-changing git command"
+  return segments
+}
+const isDevice = (p: Place) => p.segments[0] === "dev" && new RegExp(String.raw`^` + BLOCK_DEVICE).test(p.segments[1] ?? "")
+const isState = (p: Place) => p.segments.some((s) => s.toLowerCase() === STATE_DIR)
+const emptySize = (args: string[]) =>
+  args.some((a, i) => (a === "-s" || a === "--size") && /^0/.test(args[i + 1] ?? "")) || args.some((a) => /^(-s0|-s=0|--size=0)$/.test(a))
+
+// Why an agent may not write to a path: a disk device, or the plugin's own state.
+function writeReason(p: Place): string | null {
+  // The plugin's state is never the agent's, not even inside its own run directory.
+  if (isState(p)) return `it writes the plugin's own state under ${STATE_DIR}/`
+  if (p.kind === "own") return null
+  if (isDevice(p)) return "it writes to a disk device"
   return null
 }
 
-// The only git a design agent may run: read-only, so it never touches the user's index, branches, worktree or history.
+// Why an agent may not remove a path.
+function removalReason(p: Place): string | null {
+  if (p.kind === "own") return null
+  if (p.kind === "unknown") return "it removes a path held in a variable the guard cannot read"
+  if (p.kind === "home") return "it removes a home directory"
+  if (p.segments.includes(".git")) return "it removes the repository's own .git"
+  // `.` and `..` on their own: a leading `..` keeps a segment where `x/..` resolves to nothing.
+  const bare = p.raw.replace(/\/+$/, "")
+  if (p.kind === "relative" && bare === "..") return "it removes the working directory's parent"
+  if (p.kind === "relative" && (bare === "." || !p.segments.length)) return "it removes the working directory"
+  if (p.kind === "absolute") return p.segments.length ? "it removes an absolute path outside its own directories" : "it removes the filesystem root"
+  if (/^[*?]/.test(p.raw)) return "it removes everything that matches in the working directory"
+  return null
+}
+
+// What `rm` is pointed at: its arguments once the options are past (`--` ends them).
+const rmTargets = (args: Word[]): string[] => {
+  const targets: string[] = []
+  let options = true
+  for (const w of args) {
+    if (options && w.text === "--") options = false
+    else if (options && w.text.startsWith("-") && w.text !== "-") continue
+    else targets.push(w.text)
+  }
+  return targets
+}
+
+// The only git a design agent may run: read-only, so it never touches the user's index, branches,
+// worktree or history.
 const READ_ONLY_GIT = new Set([
   "status", "log", "diff", "show", "blame", "grep", "ls-files", "ls-tree", "rev-parse", "rev-list", "cat-file", "describe",
   "shortlog", "version", "help", "show-ref", "merge-base", "name-rev", "diff-tree", "for-each-ref", "annotate",
   "count-objects", "check-ignore", "verify-commit", "verify-tag", "whatchanged", "range-diff", "patch-id", "cherry",
+  "show-branch", "ls-remote",
 ])
 // Options that make an otherwise read-only command run a program or write a file. (`-p` is not
 // among them: after a subcommand it shows the patch, as in the common `git log -p`.)
@@ -172,27 +156,202 @@ const GIT_RUNNING_OPTION = /--open-files-in-pager|(?<=\s)-O|--output(?:\s|=|$)/
 // Configuration a read-only command must not be given through -c: each of these runs a program
 // during one (a status hook, an external diff, a clean or smudge filter). Paging settings are fine.
 const GIT_DANGEROUS_CONFIG = /^(core\.(fsmonitor|attributesfile)|diff\.external|filter\.)/
-// Each git invocation: global options, the subcommand, and the rest of the invocation. `git` is not
-// matched behind a dot, so a path such as `./.git` is never read as a command.
-const GIT_CALL = /(?<!\.)\bgit((?:\s+(?:-[Cc]\s+\S+|--?[\w-]+(?:=\S+)?))*)\s+([\w-]+)([^\n;&|]*)/g
+const GIT_TAKES_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix", "--config-env"])
+const GIT_CONFIG_MUTATES = ["--add", "--unset", "--unset-all", "--replace-all", "--rename-section", "--remove-section", "--edit", "-e"]
+const GIT_BRANCH_MUTATES = ["-d", "-D", "-m", "-M", "-c", "-C", "-u", "--set-upstream-to", "--unset-upstream", "--edit-description", "--move", "--copy"]
 
-export function changesGit(command: string) {
-  for (const m of String(command || "").matchAll(GIT_CALL)) {
-    const [, globals, sub, rest] = m
-    if (GIT_RUNNING_OPTION.test(`${globals} ${rest}`)) return true
-    for (const key of globals.matchAll(/(?:^|\s)-(?:c|-config-env)[=\s]+([\w.-]+)=/g)) {
-      if (GIT_DANGEROUS_CONFIG.test(key[1].toLowerCase())) return true
-    }
-    if (READ_ONLY_GIT.has(sub)) continue
-    // `git remote` and `git remote -v` only list; every other form edits the repository configuration.
-    if (sub === "remote" && /^\s*(-v|--verbose)?\s*$/.test(rest)) continue
-    return true
+// The subcommand of a git invocation, past its global options, and the words after it.
+function gitSubcommand(words: string[]): { sub: string; rest: string[] } {
+  let i = 0
+  while (i < words.length) {
+    if (GIT_TAKES_VALUE.has(words[i])) i += 2
+    else if (words[i].startsWith("-")) i++
+    else break
+  }
+  return { sub: words[i] ?? "", rest: words.slice(i + 1) }
+}
+
+// Whether a git subcommand, with its arguments, only reads. Beyond the read-only subcommands, the
+// listing forms of the commands that can also write (`git tag -l`, `git config --get x`).
+function readOnlyGit(sub: string, rest: string[]): boolean {
+  if (READ_ONLY_GIT.has(sub)) return true
+  const first = rest[0] ?? ""
+  const positional = rest.filter((w) => !w.startsWith("-"))
+  switch (sub) {
+    case "remote":
+      return rest.every((w) => w === "-v" || w === "--verbose") || first === "get-url" || first === "show"
+    case "tag":
+      return rest.length === 0 || ["-l", "--list"].includes(first) || /^-n\d*$/.test(first)
+    case "config":
+      if (rest.some((w) => GIT_CONFIG_MUTATES.includes(w)) || positional.some((w) => w.includes("="))) return false
+      return ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "-l", "--list", "--name-only", "--type", "-t", "--get-color", "--get-colorbool", "--default"].includes(first) || positional.length === 1
+    case "branch":
+      return !rest.some((w) => GIT_BRANCH_MUTATES.includes(w)) && (positional.length === 0 || first === "--list")
+    case "stash":
+    case "notes":
+      return first === "list" || first === "show"
+    case "reflog":
+      return rest.length === 0 || first === "show"
+    case "worktree":
+      return first === "list"
+    case "submodule":
+      return first === "status" || first === "summary"
   }
   return false
 }
 
-export function isDestructive(command: string) {
-  return destructiveReason(command) !== null
+// Why a git invocation is not read-only (null when it is).
+function gitReason(args: Word[]): string | null {
+  const words = args.map((w) => w.text)
+  for (let i = 0; i < words.length; i++) {
+    const a = words[i]
+    const config = a === "-c" || a === "--config-env" ? (words[i + 1] ?? "") : a.startsWith("--config-env=") ? a.slice("--config-env=".length) : ""
+    if (config && GIT_DANGEROUS_CONFIG.test(config.split("=")[0].toLowerCase())) return "a read-only git command made to run a program"
+    if (GIT_TAKES_VALUE.has(a)) i++
+    else if (a.startsWith("-")) {
+      if (GIT_RUNNING_OPTION.test(` ${a}`)) return "a read-only git command made to run a program or write a file"
+    } else break
+  }
+  const { sub, rest } = gitSubcommand(words)
+  if (rest.some((w) => GIT_RUNNING_OPTION.test(` ${w}`))) return "a read-only git command made to run a program or write a file"
+  return readOnlyGit(sub, rest) ? null : "a repository-changing git command"
+}
+
+// Why `find` is refused: it removes what it matches, or makes a destructive program do something to it.
+function findReason(r: Run, vars: Record<string, string>, own: string[]): string | null {
+  for (let k = 0; k < r.args.length; k++) {
+    const t = r.args[k].text
+    if (t === "-delete") return "find removes what it matches"
+    if (!["-exec", "-execdir", "-ok", "-okdir"].includes(t)) continue
+    const payload: Word[] = []
+    let j = k + 1
+    for (; j < r.args.length && ![";", "+", "\\;"].includes(r.args[j].text); j++) payload.push(r.args[j])
+    const inner: Simple = { assignments: [], words: payload, redirects: [], nested: [], group: null }
+    const program = programOf(inner, vars)
+    if (program && !program.unresolved && DESTRUCTIVE_PROGRAMS.has(program.program)) return "find makes a destructive program rewrite what it matches"
+    for (const script of scripts(inner)) {
+      const why = firstReason(parse(script), vars, own)
+      if (why) return why
+    }
+    k = j
+  }
+  return null
+}
+
+// Why a simple command is refused (null when it may run).
+function simpleReason(r: Run | null, s: Simple, vars: Record<string, string>, own: string[]): string | null {
+  for (const redirect of s.redirects) {
+    // A redirection that writes: `>`, `>>`, `>|`, `<>`, or a descriptor duplication given a file.
+    if (!redirect.target || (!redirect.op.includes(">") && redirect.op !== "<>")) continue
+    if ((redirect.op === ">&" || redirect.op === "<&") && /^(\d+|-)$/.test(redirect.target.text)) continue
+    const why = writeReason(place(redirect.target.text, vars, own))
+    if (why) return why
+  }
+  if (!r) return null
+  if (r.unresolved) return "its program is hidden behind an expansion the guard cannot read"
+  const p = r.program
+  const args = r.args.map((w) => w.text)
+  const paths = args.filter((a) => !a.startsWith("-"))
+  if (SYSTEM_TOOLS.test(p)) return `${p} takes the machine or a disk down`
+  if (p === "systemctl" && args.some((a) => SYSTEMCTL_TARGETS.has(a))) return "systemctl would stop or restart the machine"
+  if (p === "rm") {
+    for (const target of rmTargets(r.args)) {
+      const why = removalReason(place(target, vars, own))
+      if (why) return why
+    }
+  }
+  if (p === "truncate") return emptySize(args) ? "truncate -s 0 empties a file" : writeReason(place(paths.at(-1) ?? "", vars, own))
+  if (p === "find") return findReason(r, vars, own)
+  if (p === "dd") {
+    if (args.some((a) => a.startsWith("if="))) return "dd copies a device or an image byte for byte (if=…)"
+    for (const a of args) {
+      if (!a.startsWith("of=")) continue
+      const why = writeReason(place(a.slice(3), vars, own))
+      if (why) return why
+    }
+  }
+  if ((p === "chmod" || p === "chown") && args.some((a) => /^(-[rR]|--recursive)$/.test(a))) {
+    if (paths.some((target) => ["absolute", "home"].includes(place(target, vars, own).kind))) return `${p} -R on a whole filesystem or a home directory`
+  }
+  if (p === "tee" || p === "shred") {
+    for (const target of paths) {
+      const why = writeReason(place(target, vars, own))
+      if (why) return why
+    }
+  }
+  if (["cp", "mv", "ln", "install", "rsync"].includes(p)) {
+    const places = paths.map((a) => place(a, vars, own))
+    if (places.some(isDevice)) return "it writes to a disk device"
+    if (p === "ln" && places.some(isState)) return `it links the plugin's own state under ${STATE_DIR}/`
+    if (p === "mv" && places.some(isState)) return `it moves the plugin's own state under ${STATE_DIR}/`
+    const last = places.at(-1)
+    if (last && isState(last)) return `it writes the plugin's own state under ${STATE_DIR}/`
+  }
+  if (p === "sed" && args.some((a) => a === "-i" || a.startsWith("-i.") || a === "--in-place" || a.startsWith("--in-place="))) {
+    for (const file of paths) {
+      const why = writeReason(place(file, vars, own))
+      if (why) return why
+    }
+  }
+  if (p === "git") return gitReason(r.args)
+  return null
+}
+
+function firstReason(list: List, vars: Record<string, string>, own: string[]): string | null {
+  let found: string | null = null
+  eachSimple(list, vars, (r, _stages, s) => {
+    if (!found) found = simpleReason(r, s, vars, own)
+  })
+  return found
+}
+
+// Whether a list of commands runs a download.
+function hasDownload(list: List, vars: Record<string, string>): boolean {
+  let found = false
+  eachSimple(list, { ...vars }, (r) => {
+    if (!found && r && !r.unresolved) found = DOWNLOADERS.has(r.program)
+  })
+  return found
+}
+
+// Code fetched from the network, run: a download piped into a shell, a shell reading a download's
+// process substitution, or an eval of one.
+function downloadReason(list: List, vars: Record<string, string>): string | null {
+  let reason: string | null = null
+  eachPipeline(list, (stages) => {
+    if (reason || !stages.length) return
+    const last = programOf(stages[stages.length - 1], vars)
+    const runs = last && !last.unresolved && CODE_RUNNERS.has(last.program)
+    if (runs && stages.slice(0, -1).some((s) => hasDownload({ items: [{ op: null, pipeline: { stages: [s] } }] }, vars))) reason = "it runs code fetched from the network"
+  })
+  eachSimple(list, { ...vars }, (r, _stages, s) => {
+    if (reason || !r || r.unresolved || !CODE_RUNNERS.has(r.program)) return
+    if (s.nested.some((n) => hasDownload(n, vars))) reason = "it runs code fetched from the network"
+  })
+  return reason
+}
+
+// Why a command is refused in a child session, or null when it is allowed. Decided on the words a
+// shell would see, so `"rm" -rf /` and `r''m -rf /` are `rm`, and `echo "git push"` is an echo.
+export function destructiveReason(command: string, env: GuardEnv = {}): string | null {
+  const text = String(command ?? "")
+  const vars: Record<string, string> = { HOME: "~/", PWD: "./", ...(env.vars || {}) }
+  const own = env.own ?? []
+  const list = parse(text)
+  return firstReason(list, vars, own) ?? downloadReason(list, vars) ?? (FORK_BOMB.test(text) ? "a fork bomb" : null)
+}
+
+export function isDestructive(command: string, env?: GuardEnv): boolean {
+  return destructiveReason(command, env) !== null
+}
+
+// Whether a command changes the repository: any git invocation that is not read-only.
+export function changesGit(command: string): boolean {
+  let changes = false
+  eachSimple(parse(String(command ?? "")), {}, (r) => {
+    if (!changes && r && !r.unresolved && r.program === "git" && gitReason(r.args)) changes = true
+  })
+  return changes
 }
 
 export function withinDir(candidate: string, base: string) {
@@ -291,12 +450,17 @@ export function adjudicationWhy(f: any) {
 // The printed word may mix quoted and unquoted pieces: `"exit=$?"`, `'exit:'$?`, `exit=$?`.
 const EXIT_TRAILER = /(?:;|&&|\|\|)\s*echo\s+((?:"[^"]*"|'[^']*'|[^"'&|\s;])+)\s*$/
 
-// The text a command's trailing status print would show, when it prints exactly one `$?`.
-export function exitTrailer(command: string): string | null {
+// A trailing status print and where it starts in the command, when it prints exactly one `$?`.
+function trailerMatch(command: string): { trailer: string; index: number } | null {
   const m = EXIT_TRAILER.exec(String(command ?? ""))
   if (!m) return null
   const trailer = m[1].replace(/"([^"]*)"|'([^']*)'/g, (_piece, double, single) => double ?? single)
-  return (trailer.match(/\$\?/g) || []).length === 1 ? trailer : null
+  return (trailer.match(/\$\?/g) || []).length === 1 ? { trailer, index: m.index } : null
+}
+
+// The text a command's trailing status print would show, when it prints exactly one `$?`.
+export function exitTrailer(command: string): string | null {
+  return trailerMatch(command)?.trailer ?? null
 }
 
 // The exit status a trailing status print reported: its output's last line must be exactly that print.
@@ -315,57 +479,96 @@ export function recoverExit(command: string, output: string): number | null {
 // start with "FAILED requests are …" is not one.
 const FAILURE_TEXT =
   /\[FAIL\]|SOME CHECKS FAILED|(?:^|\n)\s*FAIL(?:ED)?(?=\s*(?::|\n|$)|\s{2,}|\t)|(?:^|\n)\s*--- FAIL:|(?:^|\n)FAILED \S+ - |\btest result: FAILED\b|\bTests?:\s+[1-9]\d* failed\b|\bTest Files\s+[1-9]\d* failed\b|(?:^|\n)\s*=+\s+[1-9]\d* failed\b/
-// What may close a masking command: the end, a separator, a closing bracket, or a comment.
-const CLOSED = String.raw`(?=\s*(?:$|[;&|)}\]]|#))`
-// A command whose recorded exit status is not the check's own: `|| true`, `cmd; true`, `|| :`,
-// `; exit 0`, `|| echo`, or a TRAILING `; echo done`. An echo earlier in a chain is not the last
-// command, so the check's own status still propagates and it is not a mask. A bare `:` counts only
-// as a whole command (`cmd || :`), not as the `: "${VAR:=x}"` default idiom; `true` may also be
-// closed by a quote, as in `sh -c "cmd || true"`. Either may be followed by a comment.
-const MASKS_EXIT = new RegExp(
-  [
-    String.raw`(?:^|[;&|]{1,2})\s*true(?=\s*(?:["']|$|[;&|)}\]]|#))`,
-    String.raw`(?:^|[;&|]{1,2})\s*:` + CLOSED,
-    String.raw`(?:;|\|\|?)\s*echo\b[^;&|]*$`,
-    String.raw`(?:^|[;&|]{1,2})\s*exit\s+0\b`,
-  ].join("|"),
-)
-// A pipe joining two commands: outside quotes, neither `||` nor an escaped `\|`.
-const PIPE = /(?<!\\)(?<!\|)\|(?!\|)/
-
 // Programs whose exit status makes no claim. A pipeline stage running one of these is an inspection
 // (its output is the evidence), so `rg pattern design.md | head` is fine. Any other program piped
 // into something else (a test runner, a script, a build, `diff`) has the status that matters hidden.
+// Git is one only when its invocation is not itself a check (`git diff --exit-code` is).
 const INSPECTION = new Set([
   "cat", "ls", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "cut", "sort", "uniq", "wc", "tr", "nl",
   "jq", "yq", "column", "tree", "file", "stat", "pwd", "which", "type", "echo", "printf", "basename", "dirname", "realpath", "readlink",
   "find", "date", "id", "uname", "whoami", "hostname", "du", "df", "printenv", "seq", "git",
 ])
+const GIT_CHECKS = new Set(["grep", "fsck", "verify-commit", "verify-tag", "apply", "check-ignore", "merge-base", "cat-file"])
 
-// The program a pipeline stage runs: that of its last simple command, past wrappers such as `cd <dir>`.
-function stageProgram(stage: string): string {
-  const words = (stage.split(/&&|\|\||;/).pop() ?? "").trim().split(/\s+/).filter(Boolean)
-  while (words.length) {
-    const word = words.shift() as string
-    if (["cd", "time", "nohup", "command", "exec"].includes(word)) {
-      if (word === "cd") words.shift()
-      continue
-    }
-    if (word === "env" || word === "sudo") {
-      while (words.length && (/^[-\w]+=/.test(words[0]) || words[0].startsWith("-"))) words.shift()
-      continue
-    }
-    return word.replace(/^.*\//, "")
-  }
-  return ""
+// Whether a git invocation's exit status is a claim: a search, a comparison asked to fail, a verification.
+function gitIsCheck(words: string[]): boolean {
+  const { sub, rest } = gitSubcommand(words)
+  return GIT_CHECKS.has(sub) || rest.some((w) => ["--exit-code", "--quiet", "--is-ancestor"].includes(w))
 }
 
-// Whether a command pipes a stage whose exit status is a claim into another command.
+// Whether a pipeline stage's exit status is a claim.
+function isCheck(s: Simple): boolean {
+  const r = programOf(s, {})
+  if (!r || r.unresolved) return false
+  return r.program === "git" ? gitIsCheck(r.args.map((w) => w.text)) : !INSPECTION.has(r.program)
+}
+
+const liveStages = (pipeline: Pipeline) => pipeline.stages.filter((s) => s.words.length || s.group)
+
+// Whether a command pipes a stage whose exit status is a claim into another command, in the line
+// itself or in a script it runs. The last stage's status is the pipeline's, so it is the one recorded.
 export function pipesACheck(command: string): boolean {
-  const stages = unquote(String(command ?? "")).split(PIPE)
-  if (stages.length < 2) return false
-  // The last stage's status is the pipeline's, so it is the one that is recorded.
-  return stages.slice(0, -1).some((stage) => !INSPECTION.has(stageProgram(stage)))
+  let piped = false
+  eachPipeline(parse(String(command ?? "")), (stages) => {
+    if (!piped) piped = stages.slice(0, -1).some(isCheck)
+  })
+  return piped
+}
+
+// Whether a list of commands ends in a check.
+function endsInCheck(list: List): boolean {
+  const stages = list.items.at(-1) ? liveStages(list.items.at(-1)!.pipeline) : []
+  return stages.length > 0 && isCheck(stages[stages.length - 1])
+}
+
+// Whether a command runs a check inside a command substitution or backticks, where its exit status
+// belongs to whatever uses it, never to the command. A substitution that is itself the value of an
+// assignment keeps its status (`out=$(cmd)` leaves it in `$?`), so that is not one.
+export function substitutesCheck(command: string): boolean {
+  let found = false
+  eachSimple(parse(String(command ?? "")), {}, (r, _stages, s) => {
+    if (found) return
+    const words = r ? s.words : []
+    if (words.some((w) => w.nested.some(endsInCheck))) found = true
+  })
+  return found
+}
+
+const MASKS = "the command masks the real exit status; run the check on its own so its exit code is what gets recorded"
+
+// The status a list of commands leaves is its last pipeline's, so a list ending in a command with no
+// status of its own replaces the status of what precedes it: `|| true`, `; :`, `exit 0`, or an echo or
+// printf joined by anything but `&&` (there a failure still surfaces: the echo never runs). `true`
+// and `:` count under every join, as the earlier rules held. A list of one command masks nothing.
+function maskInList(items: Item[]): string | null {
+  if (items.length < 2) return null
+  const last = items[items.length - 1]
+  const stages = liveStages(last.pipeline)
+  if (stages.length !== 1 || stages[0].group) return null
+  const r = programOf(stages[0], {})
+  if (!r || r.unresolved) return null
+  const masks =
+    r.program === "true" || r.program === ":" || (r.program === "exit" && (r.args[0]?.text ?? "") === "0") || ((r.program === "echo" || r.program === "printf") && last.op !== "&&")
+  return masks ? MASKS : null
+}
+
+// Why a command's recorded exit status would not be its check's own, or null. Read on every list of
+// the line, a script it runs included.
+export function maskReason(command: string): string | null {
+  let reason: string | null = null
+  eachList(parse(String(command ?? "")), (items) => {
+    if (!reason) reason = maskInList(items)
+  })
+  return reason
+}
+
+// Whether what stands before a trailing status print is one check, so that the print reports that
+// check's own status: a single command, or an `&&` chain that ends in it (an earlier failure is then
+// what `$?` holds). A `;`, `||` or a pipe before the print would have its last stage's status printed.
+function printsOwnStatus(body: string): boolean {
+  const items = parse(body).items
+  if (!items.length || items.some((item) => item.op && item.op !== "&&")) return false
+  return liveStages(items[items.length - 1].pipeline).length === 1
 }
 
 // A recorded artifact that contradicts itself: an exit 0 with a failure in the output, or a
@@ -374,23 +577,30 @@ export function pipesACheck(command: string): boolean {
 export function evidenceProblem(rec: any): string | null {
   const output = String(rec?.output_preview ?? rec?.output ?? "")
   const command = String(rec?.command ?? "")
+  const trailer = trailerMatch(command)
   // The stored reason stands, except for a status trailer recorded before the plugin read trailers back.
-  if (rec?.suspect && exitTrailer(command) == null) return rec.suspect
+  if (rec?.suspect && !trailer) return rec.suspect
   // A pipe hides the exit status of every stage but the last; that matters when such a stage is a
   // check. A trailing `$?` print reports that last stage, so it recovers nothing there.
   const piped = pipesACheck(command)
   if (piped && rec?.exit_code === 0) {
     return "the command pipes a check's output through another command, so the recorded exit status is that stage's, not the check's (a trailing status print reports that same last stage); run the check on its own"
   }
-  const recovered = piped ? null : rec?.exit_code_recovered === true ? rec.exit_code : recoverExit(command, output)
+  if (!piped && rec?.exit_code === 0 && substitutesCheck(command)) {
+    return "a check runs inside a command substitution, so its exit status is not the command's own; run the check on its own"
+  }
+  // What stands before the print is what it reports the status of.
+  const body = trailer ? command.slice(0, trailer.index) : command
+  // The print recovers a status only when it is a check's own: one command, or an `&&` chain that
+  // ends in it. After a `;` or an `||` it reports whatever ran last (`false; true; echo "exit=$?"`).
+  const recoverable = trailer ? printsOwnStatus(body) : rec?.exit_code_recovered === true
+  const recovered = piped || !recoverable ? null : rec?.exit_code_recovered === true ? rec.exit_code : recoverExit(command, output)
   // The output contradicts the exit code: the more specific diagnosis, so it is reported first.
   const exit = recovered ?? rec?.exit_code
   if (exit === 0 && FAILURE_TEXT.test(output)) {
     return "the command exited 0 but its output reports a failure; the exit status is masked"
   }
-  if (recovered == null && MASKS_EXIT.test(command)) {
-    return "the command masks the real exit status; run the check on its own so its exit code is what gets recorded"
-  }
+  if (recovered == null) return maskReason(body)
   return null
 }
 
@@ -418,6 +628,11 @@ export function unbackedReason(state: any, ev: any, opts?: { independentOf?: str
   if (ev?.class !== "executable" && ev?.class !== "model_checked") return null
   if (!rec) return `no recorded evidence artifact${aid ? ` for ${aid}` : ""}`
   if (!STRONG_EVIDENCE.has(rec.class)) return `${aid} is a ${rec.class || "unclassified"} record, not executable/model-checked evidence`
+  // An executable or model-checked claim must cite a command the plugin captured. An authoritative
+  // record is typed in by its recorder, so letting one back such a claim would defeat the capture rule.
+  if (rec.class === "authoritative") return `${aid} is an authoritative record (typed in, not a captured command); an executable or model_checked claim needs a record the plugin captured`
+  // A command whose exit status the host did not report proved nothing either way.
+  if (rec.captured === true && rec.exit_code == null) return `${aid}: the command's exit status was not captured`
   return null
 }
 
@@ -966,8 +1181,11 @@ export function citedRequirementIds(state: any, extra: string[] = []): Set<strin
 // check against when the document has no ids; a reference is then taken as given.
 export function citesConstraint(constraints: string | null | undefined, ref: string): boolean {
   if (!constraints || !/\b[A-Z]{1,8}-\d+\b/.test(constraints)) return true
+  const defined = new Set(constraints.match(/\b[A-Z]{1,8}-\d+\b/g) ?? [])
   const ids = String(ref ?? "").match(/\b[A-Z]{1,8}-\d+\b/g)
-  return ids ? ids.every((id) => constraints.includes(id)) : constraints.includes(String(ref ?? "").trim())
+  // An id must be a defined one exactly: `C-1` is not `C-10`.
+  if (ids) return ids.every((id) => defined.has(id))
+  return constraints.includes(String(ref ?? "").trim())
 }
 
 // Structural checks on a submitted verdict (returned so the Falsifier can fix all at once).
@@ -1054,6 +1272,8 @@ export function verdictProblems(
       )
     }
     if (f.artifact_ref != null && typeof f.artifact_ref !== "string") problems.push(`${label} artifact_ref must be a string`)
+    // Blank is no citation: whitespace would otherwise pass the existence check and still bind.
+    else if (typeof f.artifact_ref === "string" && f.artifact_ref.length > 0 && !f.artifact_ref.trim()) problems.push(`${label} artifact_ref is blank: cite the design file it bears on, e.g. "03-architecture.md#section"`)
     else if (opts.artifactExists && typeof f.artifact_ref === "string" && f.artifact_ref.trim() && !opts.artifactExists(f.artifact_ref)) {
       problems.push(
         `${label} artifact_ref '${f.artifact_ref}' names no existing file in the run directory or the project: cite the design file it bears on, e.g. "03-architecture.md#section"`,
@@ -1100,7 +1320,12 @@ export function responseProblems(state: any, response: any, initial: boolean, op
     // from this round, since one from an earlier revision cannot speak for the design under review.
     const why = r.disposition === "rebut" && r.refutation_evidence?.verification === "verified" ? unbackedReason(state, r.refutation_evidence, { round: state.round }) : null
     if (why) problems.push(`${label} claims verified ${r.refutation_evidence.class} evidence with ${why}; record it with design_record_evidence and cite its id as refutation_evidence.artifact_id`)
-    const id = String(r.finding_id ?? "")
+    // An id is an id: an array or a number is not coerced into one (`["F-001"]` used to answer F-001).
+    if (typeof r.finding_id !== "string" || !r.finding_id.trim()) {
+      problems.push(`${label} finding_id must be a non-empty string naming a finding on the board (${[...open].join(", ") || "none"})`)
+      return
+    }
+    const id = r.finding_id
     if (!open.has(id)) problems.push(`${label} does not name a finding on the board (${[...open].join(", ") || "none"})`)
     else if (seen.has(id)) problems.push(`duplicate response for '${id}'`)
     else seen.add(id)
@@ -1138,7 +1363,7 @@ export function adjudicationFor(state: any, id: string, round: number): string |
 
 // The validation ladder for one verdict finding and the Architect's response.
 export function classifyFinding(state: any, f: any, resp?: any) {
-  if (!isCited(f) || !f?.artifact_ref) return { status: "rejected_noise", contested: false }
+  if (!isCited(f) || !f?.artifact_ref?.trim()) return { status: "rejected_noise", contested: false }
   // Another subsystem's concern is advisory here, unless it is a verified blocker/major against this design.
   if (!categoryInScope(state, f.category) && !(isBindingEvidence(f) && GATE_SEVERITIES.has(f.severity))) return { status: "advisory", contested: false }
   let base: string
@@ -1236,7 +1461,8 @@ export function looseEnds(child: any) {
     status,
     claim: String(f.claim || "").slice(0, 200),
   })
-  const open = (child.open_findings || []).filter((f: any) => !["resolved", "rejected_noise", "accepted_risk"].includes(f.status))
+  // The same idea of "closed" as everywhere else (decomposition.ts uses isSettled), plus rejected noise.
+  const open = (child.open_findings || []).filter((f: any) => !(isSettled(f) || f.status === "rejected_noise"))
   return [...open.map((f: any) => item(f, f.status)), ...mergeRisks(child.risks || [], child.open_findings).map((r: any) => item(r, "accepted_risk"))]
 }
 
@@ -1296,7 +1522,7 @@ export function isNewGateFinding(f: any) {
     GATE_SEVERITIES.has(f?.severity) &&
     isBindingEvidence(f) &&
     isCited(f) &&
-    !!f.artifact_ref
+    !!f?.artifact_ref?.trim()
   )
 }
 
@@ -1461,10 +1687,13 @@ export function gateAcceptance(state: any, phase: string) {
 }
 
 // The verification verdict settles it: the acceptance stands, or the run goes on (or stops at budget).
+// It stands only on a clean board: the verification round is narrower than a full one (it re-checks
+// fixes, it does not survey), so it can slide the examined window off the only round that looked at
+// some dimension. An acceptance with a coverage gap would contradict decidePhase on the same state.
 export function settleVerification(state: any) {
   const target = state.verify?.target
   state.verify = null
-  if (gateClear(state)) return target
+  if (boardClean(state)) return target
   return state.round - integrationBase(state) > state.budgets.max_rounds ? "budget_stopped" : "responding"
 }
 
@@ -1635,6 +1864,21 @@ export function refusalSummary(refusals: any[]) {
 }
 
 // extras carries plugin-only context: the design directory and effective shell policy.
+// How many standing decisions an Architect is given in full, newest first. Rationale and
+// alternatives are what make a decision costly to carry, and every round used to carry all of them:
+// the hand-off doubled between the fourth and the twentieth round of a deep run on that alone.
+export const DECISION_WINDOW = 16
+
+// The standing decisions, the newest `DECISION_WINDOW` in full and the rest as their id and text.
+export function decisionsFor(state: any) {
+  const standing = (state.decisions || []).filter((d: any) => d.status !== "superseded")
+  const older = Math.max(0, standing.length - DECISION_WINDOW)
+  return [
+    ...standing.slice(0, older).map((d: any) => ({ id: d.id, decision: d.decision, summary_only: true })),
+    ...standing.slice(older),
+  ]
+}
+
 export function handoff(state: any, role: string, extras: { designDir?: string; shellPolicy?: string; looseEnds?: any[]; scratchDir?: string } = {}) {
   return {
     run_id: state.run_id,
@@ -1647,7 +1891,8 @@ export function handoff(state: any, role: string, extras: { designDir?: string; 
     scratch_dir: extras.scratchDir || null,
     requirements: state.requirements,
     // The Falsifier stays independent: it never sees the Architect's rationale.
-    decisions: role === "falsifier" ? [] : state.decisions,
+    decisions: role === "falsifier" ? [] : decisionsFor(state),
+    superseded_decisions: role === "falsifier" ? [] : (state.decisions || []).filter((d: any) => d.status === "superseded").map((d: any) => d.id),
     // Evidence of this round and the previous one, with the command behind each id: enough for the
     // Architect to re-run the checks behind the findings it answers, and for the Falsifier to
     // re-check the Architect's rebuttals. Older records cannot be cited anyway (a binding claim

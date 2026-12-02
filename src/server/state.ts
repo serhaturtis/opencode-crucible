@@ -59,7 +59,25 @@ export function api(dir: string) {
 }
 
 // child session id -> the last time it showed activity, plus where its run lives.
-export const watchdogs = new Map<string, { last: number; persisted: number; dir: string; slug: string; timeout: number; tools: Set<string>; waiting: boolean; started: boolean }>()
+export type Watchdog = { last: number; persisted: number; dir: string; slug: string; timeout: number; tools: Set<string>; pending: Set<string>; started: boolean }
+export const watchdogs = new Map<string, Watchdog>()
+
+// A permission prompt pauses the inactivity clock from the moment it arrives, and only the reply to
+// that prompt resumes it: several can be pending at once, and answering one leaves the others. The
+// rule lives here, behind one surface, since it is written from the event loop, from the guard and
+// from the reply handler.
+export function pauseWatchdog(childID: string, requestID?: string) {
+  const w = watchdogs.get(childID)
+  if (w) w.pending.add(requestID ?? "*")
+}
+
+export function resumeWatchdog(childID: string, requestID?: string) {
+  const w = watchdogs.get(childID)
+  if (!w) return
+  // A prompt that came without an id cannot be matched to its reply: any reply ends that wait.
+  if (requestID == null || w.pending.has("*")) w.pending.clear()
+  else w.pending.delete(requestID)
+}
 
 export const lastCompacted = new Map<string, number>()
 

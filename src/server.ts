@@ -10,7 +10,7 @@ import { onPermissionAsked, onPermissionEvaluate, onPermissionReplied, rewriteSh
 import { ARCHITECT_PROMPT, COMMAND_TEMPLATE, FALSIFIER_PROMPT, REFEREE_PROMPT } from "./server/prompts"
 import { compactionContext, ensureRefereeAgent } from "./server/reporting"
 import { killMarked, noteTool, onBusy, onIdle, onSessionDeleted, onSessionError, onSessionInterrupted, parseModelRef, recoverRuns, stopWatchdogSweeper, touchWatchdog } from "./server/scheduler"
-import { COMPACTION_EVENTS, CONTEXTS, OPTIONS, WATCHDOG_ACTIVITY_EVENTS, lastCompacted, options, recoveredDirs, watchdogs } from "./server/state"
+import { COMPACTION_EVENTS, CONTEXTS, OPTIONS, WATCHDOG_ACTIVITY_EVENTS, lastCompacted, options, pauseWatchdog, recoveredDirs, watchdogs } from "./server/state"
 import { TOOL_DEFINITIONS } from "./server/tools"
 
 // The session an event belongs to (V2 payloads carry `data.sessionID`).
@@ -42,10 +42,11 @@ function eventJob(dir: string, event: any): (() => Promise<void>) | null {
   if (!sid) return null
   if (event.type === "session.status" && statusType === "busy") return () => onBusy(dir, sid)
   if (event.type === "session.idle" || event.type === "session.execution.succeeded" || (event.type === "session.status" && statusType === "idle")) {
-    return () => onIdle(dir, sid)
+    return () => onIdle(dir, sid, Number(event?.created) || undefined)
   }
-  if (event.type === "session.execution.failed") return () => onSessionError(dir, sid, event?.data?.error)
-  // Every bus event carries its creation time; it tells a late report from an interrupt in flight.
+  if (event.type === "session.execution.failed") return () => onSessionError(dir, sid, event?.data?.error, Number(event?.created) || undefined)
+  // Every bus event carries its creation time (the host's schema requires it); it tells a late report
+  // from the turn in flight, whichever handler reads it.
   if (event.type === "session.execution.interrupted") return () => onSessionInterrupted(dir, sid, String(event?.data?.reason || ""), Number(event?.created) || undefined)
   return null
 }
@@ -64,10 +65,9 @@ async function handleBusEvent(dir: string, event: any) {
   // a user is being asked about would be aborted meanwhile. The job decides what happens next: an
   // unattended run rejects the prompt and resumes the watchdog itself; an interactive one waits.
   if (event.type === "permission.asked") {
-    const w = sid ? watchdogs.get(sid) : undefined
-    if (w) w.waiting = true
+    if (sid) pauseWatchdog(sid, event.data?.id)
     enqueueEvent(() => onPermissionAsked(dir, event.data))
-  } else if (sid && event.type === "permission.replied") enqueueEvent(() => onPermissionReplied(sid))
+  } else if (sid && event.type === "permission.replied") enqueueEvent(() => onPermissionReplied(sid, event.data?.requestID))
   // A compaction can end a turn's step with an idle; remember it so that idle is not read as the turn ending.
   if (sid && COMPACTION_EVENTS.has(event.type)) lastCompacted.set(sid, Date.now())
   const job = eventJob(dir, event)

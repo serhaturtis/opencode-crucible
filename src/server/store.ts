@@ -1,6 +1,7 @@
 // Persistence: run state files, the session registry, slug resolution, and the design-directory layout.
 
 import * as fs from "node:fs/promises"
+import type { FileHandle } from "node:fs/promises"
 import { existsSync, statSync } from "node:fs"
 import * as path from "node:path"
 import { REQUIRED_DIMENSIONS, SCHEMA_VERSION, budgetsFor, childSlug, normalizeSlug, nowIso, renderRequirements, withinDir } from "../core.ts"
@@ -58,13 +59,35 @@ async function readJson(file: string, fallback: any) {
   }
 }
 
+// A directory's entry is flushed like a file's contents, where the system allows it (a rename that
+// is not flushed can be lost with the power, leaving the old name or an empty file behind).
+async function flushDirectory(directory: string) {
+  let handle: FileHandle | null = null
+  try {
+    handle = await fs.open(directory, "r")
+    await handle.sync()
+  } catch {
+    // not every filesystem syncs directories
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
 export async function writeJsonAtomic(file: string, value: any) {
   await fs.mkdir(path.dirname(file), { recursive: true })
-  const tmp = `${file}.tmp.${Math.random().toString(36).slice(2)}`
+  const tmp = `${file}.tmp.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}`
+  let handle: FileHandle | null = null
   try {
-    await fs.writeFile(tmp, JSON.stringify(value, null, 2))
+    handle = await fs.open(tmp, "w")
+    await handle.writeFile(JSON.stringify(value, null, 2))
+    // Flushed before it takes the name: after a rename alone, a power loss can leave it empty.
+    await handle.sync()
+    await handle.close()
+    handle = null
     await fs.rename(tmp, file)
+    await flushDirectory(path.dirname(file))
   } catch (error) {
+    await handle?.close().catch(() => {})
     await fs.rm(tmp, { force: true }).catch(() => {})
     throw error
   }

@@ -12,24 +12,31 @@ is still open.
 eliciting → designing → (falsifying → responding)* → terminal
 ```
 
-## Why a referee
+## Rules and reasons
 
-An adversarial loop is only as good as its gate. The plugin owns the gate, and it is strict about
-what counts:
+An adversarial loop is only as good as its gate. The plugin owns the gate. Each rule below says what
+it refuses, holds or downgrades, and what goes wrong without it:
 
-- **Evidence must be real.** An executable claim cites an artifact the plugin itself captured from a
-  command the agent actually ran, in the current round, with its exit code, git revision, script
-  digest and environment. A record that masks its exit status (`|| true`, a trailing `; echo done`,
-  a check piped into another command) is kept but cannot back a binding finding.
-- **Citations must resolve.** A finding's requirement ids must exist in the ledger and its
-  `artifact_ref` must name a file that exists.
-- **Nothing gates unanswered.** A response that skips a blocker or major the Architect has never
-  answered is refused. A finding leaves the board only through a disposition or the user's ruling,
-  never because the Falsifier stopped raising it.
-- **Fixes are checked.** An acceptance that rests on fixes made in the same round waits for one more
-  Falsifier pass over them.
-- **Evidence is independent.** The Architect's own artifacts cannot back a finding against it, and
-  the Falsifier never sees the Architect's rationale.
+| Rule | Refuses, holds or downgrades | Because |
+| --- | --- | --- |
+| Citations resolve | A finding citing a requirement id outside the ledger, a constraint the constraints document does not define, a subsystem the run does not have, or a file that does not exist | A fabricated citation reads as a real gap, and the loop chases a problem nobody asked for |
+| Round and revision match | A verdict for another round; a response for another revision, or for a finding not on the board | A late message from a replaced turn would be scored as this round's |
+| Evidence is captured, not described | For a dispatched agent, executable or model-checked evidence whose command did not run with the shell tool that turn: the plugin records what the shell printed and its exit code, with the git revision, script digest and environment, never what the agent types. Such a claim cannot cite an authoritative record either, since that class is typed in | An agent can describe any result. Only a command the plugin saw run is one |
+| The exit status is the command's own | `cmd \|\| true`, a trailing `; echo done`, a command on the next line, a check piped into another command or run inside a command substitution or a shell script, a status print that follows a semicolon or `\|\|`, or exit 0 over a failure message: kept, marked suspect, unable to back a binding finding. `cmd; echo "exit=$?"` is recovered instead: the printed status is read back | These make a failing check look like a passing one; the trailer is the one habit that hides nothing |
+| Evidence is fresh and independent | A binding finding on evidence from an earlier round, or recorded by the party it attacks. The Referee's records count, since it is the user's side | Evidence for an older revision cannot speak for the design under review, and self-attestation is not review. The Falsifier never sees the Architect's rationale |
+| Nothing gates unanswered | A response that leaves a gating blocker or major without a disposition, unless it already waits for the user | A finding would leave the board as soon as the Falsifier stopped raising it |
+| A rebuttal is checked | A rebuttal claiming verified executable or model-checked evidence without an artifact recorded this round. A rebuttal without verified strong evidence closes nothing: the finding goes to the user | "Wrong", unchecked, would close any finding |
+| A held question stays | Re-raising a finding that awaits the user's ruling with something weaker than what it holds | A weaker re-raise would drop the user's question and the gate with it |
+| Some questions are the user's | A finding the Falsifier marks `needs_adjudication` (a contradiction between two musts, say) through the Architect's answer; `accept_risk` or `wont_fix` on a verified blocker or major becomes the user's question too | The Architect cannot settle a conflict between requirements, nor accept a verified defect on its own |
+| Fixes are attacked | An acceptance resting on fixes made in the same round waits for one more Falsifier pass | A fix nobody has attacked is a claim, not a result |
+| Convergence is earned | `converged` needs zero binding blockers, majors within `majors_threshold`, no new blocker or major for `k` rounds, a complete coverage matrix and a design within `max_spec_lines`. The pass that verifies last-minute fixes is held to the coverage matrix too | Otherwise a design converges by being under-attacked: dimensions left unexamined, or a critic gone quiet |
+| An honest alternative | Nothing gating, but exactly one new validated finding a round for `k` rounds, or a clean board at the round budget: `accepted_with_reservations`, never `converged`, and never under `strict` | It is the true name for a design that survives while it is still being improved |
+| A stall is named | Gating findings open and their count not shrinking for `m` rounds: `no_progress`. The round budget: `budget_stopped`. The line budget: a notice, not a refusal | A loop that cannot end, or ends without saying why, is not a verdict |
+| Rulings are final and recorded | A later response cannot undo the user's ruling; a ruling that changes a requirement is followed by an amendment that bumps the ledger's version and keeps the old text | Otherwise the record of why a requirement reads as it does is lost |
+| Unattended agents are guarded | In child sessions, under every shell policy: catastrophic commands (`rm -rf /`, `~`, `.git` or the working directory; `dd` to a device; `curl … \| sh`; halting the machine), `truncate -s 0`, `find -delete`, every git subcommand but the read-only ones, and the same shell command a fourth time in a turn. Commands are read as a shell reads them, so quotes, variables and `-c` scripts hide nothing, while prose that merely mentions a command is left alone. The plugin's own state under `.crucible/` is never theirs to write, by path, link or redirect. Under `guarded`, also writes outside the run's own and scratch directories | They run without you, in your repository |
+| An interrupt sticks | Interrupting a child session pauses the run (`user_interrupt`), and resume continues that same session. The host's own inactivity timeout retries once, then ends the run as `no_progress` | An interrupt that re-dispatched the agent at once was observed |
+| A prompt pauses the clock | A child waiting for your permission is not watched for inactivity, from the moment the prompt arrives | The wait was recorded after a disk read that could outlast a short window, and the turn you were being asked about was aborted |
+| Refusals are recorded | Every refused call, the plugin's own guard denials included, becomes a line with its reason in the run's `.crucible/refusals.jsonl` | A guard that refuses silently looks like a model that ignores you |
 
 ## Install
 
@@ -73,6 +80,10 @@ order and the root then reviews their integration.
 
 The sidebar shows every live design, its round and score, what needs you, and each subsystem.
 
+A Referee with nobody at the console (`opencode run`, a script) cannot ask you. When a ruling is
+pending it says which items wait and carries on with whatever does not depend on them; it never
+assumes a ruling. Give your rulings up front, or in that session's next message.
+
 ## What the agents may do
 
 Dispatched agents run unattended, so the plugin sets their boundaries:
@@ -82,7 +93,8 @@ Dispatched agents run unattended, so the plugin sets their boundaries:
 - The Falsifier never edits the design; the Architect never edits the review log.
 - Read-only git only; destructive and repository-changing commands are refused, as is `rm -rf .git`.
 - A turn that goes silent past the inactivity window (default 10 minutes, longer while a tool runs)
-  is aborted and retried once. Processes a turn leaves behind are killed when it ends.
+  is aborted and retried once. Processes a turn leaves behind are killed when it ends, as long as
+they kept the environment the turn started them with; one that sheds it survives.
 
 It is a guard, not a sandbox: commit your work before a run.
 

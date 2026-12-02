@@ -1,12 +1,13 @@
 // Child-agent guards: scratch directories, permission rules, the file and shell guards.
 
 import * as path from "node:path"
+import * as fs from "node:fs"
 import * as os from "node:os"
 import { destructiveReason, withinDir } from "../core.ts"
 import { callerRun, recordRefusal } from "./evidence"
 import { designDir, relDesignDir } from "../paths.ts"
 import { notify } from "./reporting"
-import { MAX_IDENTICAL_SHELL_CALLS, api, effectiveShellPolicy, shellKey, shellOriginals, shellRuns, watchdogs } from "./state"
+import { MAX_IDENTICAL_SHELL_CALLS, api, effectiveShellPolicy, resumeWatchdog, shellKey, shellOriginals, shellRuns } from "./state"
 
 // Times this exact command already ran in the dispatched session's current turn (the loop guard's count).
 function identicalShellCalls(state: any, sessionID: string, command: string): number {
@@ -50,10 +51,7 @@ export async function onPermissionAsked(dir: string, p: any) {
   if (!sid || !p?.id) return
   // The watchdog was paused when the prompt arrived (handleBusEvent). Only an interactive run
   // keeps it paused; every other outcome below resumes it, since the agent's turn goes on.
-  const resume = () => {
-    const w = watchdogs.get(sid)
-    if (w) w.waiting = false
-  }
+  const resume = () => resumeWatchdog(sid, p.id)
   const caller = await callerRun(dir, sid)
   if (!caller) {
     resume()
@@ -84,11 +82,18 @@ export async function onPermissionEvaluate(dir: string, event: any) {
   if (event.action === "shell") {
     // The blocklist and the loop guard hold under every policy: `allow` changes where an agent may
     // write, not what it may run.
+    // The guard reads the variables the command runs with (onShellInput exports them) and knows which
+    // directories are the run's own, where removing a tree is housekeeping.
+    const scratch = runScratch(caller.slug)
+    const env = { vars: { CRUCIBLE_SCRATCH: scratch, CRUCIBLE_WORKTREE: dir }, own: [scratch, designDir(dir, caller.slug)] }
     for (const cmd of event.resources || []) {
-      const reason = destructiveReason(String(cmd))
+      const reason = destructiveReason(String(cmd), env)
       if (!reason) continue
       event.effect = "deny"
-      event.message = `Crucible guard: ${reason} is blocked (read-only git such as status, log, diff and show is allowed).`
+      // The hint about read-only git belongs to the git refusal alone: on "truncate -s 0 empties a
+      // file" it read as a non sequitur, and the reason is a clause about the command, not a subject.
+      const hint = reason === "a repository-changing git command" ? " (read-only git such as status, log, diff and show is allowed)" : ""
+      event.message = `Crucible guard: this command is refused: ${reason}${hint}.`
       // A refusal by the plugin's own guard is friction too, and the only place it is recorded.
       await recordRefusal(dir, "shell", { command: String(cmd) }, event.sessionID, { error: event.message })
       return
@@ -104,7 +109,7 @@ export async function onPermissionEvaluate(dir: string, event: any) {
   }
   if (event.action === "edit") {
     for (const file of event.resources || []) {
-      const problem = fileGuard(dir, caller, file, policy)
+      const problem = await fileGuard(dir, caller, file, policy)
       if (problem) {
         event.effect = "deny"
         event.message = `Crucible guard: ${problem}`
@@ -116,27 +121,85 @@ export async function onPermissionEvaluate(dir: string, event: any) {
 }
 
 // The user answered a permission prompt: the turn is active again, so the watchdog resumes.
-export function onPermissionReplied(sessionID: string) {
-  const w = watchdogs.get(sessionID)
-  if (w) w.waiting = false
+export function onPermissionReplied(sessionID: string, requestID?: string) {
+  resumeWatchdog(sessionID, requestID)
+}
+
+// What a path names, not the path: a symlink resolves to its target, and a file that does not
+// exist yet resolves past its nearest existing ancestor.
+async function realTarget(file: string): Promise<string> {
+  try {
+    return await fs.promises.realpath(file)
+  } catch {
+    const parent = path.dirname(file)
+    return parent === file ? file : path.join(await realTarget(parent), path.basename(file))
+  }
+}
+
+// The run's own file a hardlink is another name for (matched by device and inode), preferring its
+// state: `ln .crucible/state.json notes.md` then editing notes.md writes the state.
+async function hardlinked(runDir: string, real: string, stat: any): Promise<string | null> {
+  if (!stat?.isFile() || stat.nlink <= 1) return null
+  let found: string | null = null
+  const walk = async (directory: string): Promise<void> => {
+    let entries
+    try {
+      entries = await fs.promises.readdir(directory, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const at = path.join(directory, entry.name)
+      if (entry.isDirectory()) {
+        if (entry.name !== ".git") await walk(at)
+      } else if (entry.isFile() && at !== real) {
+        try {
+          const other = await fs.promises.stat(at)
+          if (other.dev !== stat.dev || other.ino !== stat.ino) continue
+          if (at.includes(`${path.sep}.crucible${path.sep}`)) {
+            found = at
+            return
+          }
+          found ??= at
+        } catch {
+          // a file that vanished between listing and statuting is nobody's target
+        }
+      }
+    }
+  }
+  await walk(runDir)
+  return found
 }
 
 // Protocol hard rules for files: state only via design_* tools, writes only inside the run dir.
-// Protocol hard rules for files: state only via design_* tools, writes only inside the run dir.
 // Under the `allow` policy a write anywhere else is permitted too; the plugin's own state and the
-// roles' ownership of the run's files are not policy-dependent.
-function fileGuard(dir: string, caller: { slug: string; role: string | null }, file: string, policy: string): string | null {
+// roles' ownership of the run's files are not policy-dependent. Decided on the file reached, so a
+// symlink, a hardlink or a differently cased `.CRUCIBLE` is not a way around them.
+async function fileGuard(dir: string, caller: { slug: string; role: string | null }, file: string, policy: string): Promise<string | null> {
   const abs = path.resolve(dir, file)
-  if (withinDir(abs, SCRATCH_DIR)) return null
-  const runDir = designDir(dir, caller.slug)
-  const relative = path.relative(runDir, abs)
-  if (relative.split(path.sep).includes(".crucible")) return "run state under .crucible/ is written only by the design_* tools."
+  const real = await realTarget(abs)
+  if (withinDir(real, SCRATCH_DIR)) return null
+  const runDir = await realTarget(designDir(dir, caller.slug))
+  const isState = (target: string) => path.relative(runDir, target).split(path.sep).some((segment) => segment.toLowerCase() === ".crucible")
+  // A file is looked up under another name only when its own name protects nothing: the state file
+  // itself is the state, whatever else links to it.
+  const stat = await fs.promises.stat(real).catch(() => null)
+  const reached = isState(real) ? real : ((await hardlinked(runDir, real, stat)) ?? real)
+  const relative = path.relative(runDir, reached)
+  const shown = (target: string) => path.relative(dir, target).split(path.sep).join("/")
+  if (relative.split(path.sep).some((segment) => segment.toLowerCase() === ".crucible")) {
+    return reached === abs
+      ? "run state under .crucible/ is written only by the design_* tools."
+      : `${shown(abs)} is another name for ${shown(reached)}: run state under .crucible/ is written only by the design_* tools.`
+  }
   const outside = relative.startsWith("..") || path.isAbsolute(relative)
   if (outside && policy === "allow") return null
   if (outside) return `the ${caller.role || "agent"} of run '${caller.slug}' may only write inside its own run directory (${relDesignDir(dir, caller.slug)}) or ${SCRATCH_DIR}.`
   const name = relative.split(path.sep).join("/")
   if (caller.role === "falsifier" && ((/\.md$/i.test(name) && name !== "07-review-log.md") || name === "decomposition.json")) {
-    return "the Falsifier never edits design artifacts; it writes only 07-review-log.md (submit findings with design_submit_verdict)."
+    return reached === abs
+      ? "the Falsifier never edits design artifacts; it writes only 07-review-log.md (submit findings with design_submit_verdict)."
+      : `${shown(abs)} is another name for the design artifact ${name}: the Falsifier never edits design artifacts; it writes only 07-review-log.md.`
   }
   if (caller.role === "architect" && ["00-brief.md", "01-requirements.md", "07-review-log.md", "08-open-issues.md"].includes(name)) {
     return `${name} is owned by the ${name === "07-review-log.md" ? "Falsifier" : "plugin"}; the Architect edits the design artifacts only.`

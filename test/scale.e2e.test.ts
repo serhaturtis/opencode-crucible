@@ -156,10 +156,16 @@ function makeContext(client: any, options: any, dir: string) {
       }
     },
   }
+  let lastStamp = 0
   const pushEvent = (event: any) => {
+    // Every host event carries its creation time; the handlers read it to tell a late report from
+    // the turn in flight, and a repeated delivery from a new one. Stamps never repeat (a test may
+    // set one to place an event in time, or to repeat a delivery on purpose).
+    lastStamp = event.created == null ? Math.max(Date.now(), lastStamp + 1) : lastStamp
+    const stamped = { created: lastStamp, ...event }
     const resolve = pending.shift()
-    if (resolve) resolve({ value: event, done: false })
-    else events.push(event)
+    if (resolve) resolve({ value: stamped, done: false })
+    else events.push(stamped)
   }
   const editor = (): any => ({
     list: () => [],
@@ -1185,7 +1191,10 @@ async function waitFor(condition: () => boolean | Promise<boolean>, timeoutMs = 
 
 test("watchdog measures inactivity, not total turn duration", async () => {
   // A short window (600 ms) that still tolerates a busy machine; the turn stays active for twice that.
-  const { dir, client, hooks, call, j, emit } = await harness({ watchdogMs: 600, watchdogSweepMs: 25 })
+  // The host reports the turn as running, so the recovery sweep (two seconds after start-up) leaves it
+  // to the watchdog this test is about.
+  let running: Record<string, any> = {}
+  const { dir, client, hooks, call, j, emit } = await harness({ watchdogMs: 600, watchdogSweepMs: 25 }, { status: () => running })
   try {
     await call("design_start", { system: "Watch", brief: "b", slug: "watch", mode: "fast" })
     await call("design_add_requirement", { slug: "watch", text: "r", priority: "must" })
@@ -1194,6 +1203,7 @@ test("watchdog measures inactivity, not total turn duration", async () => {
     expect(d.dispatch.role).toBe("architect")
     let st = await readState(dir, "watch")
     const child = st.dispatch.child_session_id
+    running = { [child]: {} }
 
     // Keep the turn alive past the window with streamed activity.
     const touch = () => emit({ type: "session.text.delta", data: { sessionID: child, delta: "x" } })
@@ -1317,6 +1327,26 @@ test("an escalation is not marked delivered when the Referee prompt fails", asyn
     await fs.rm(dir, { recursive: true, force: true })
   }
 })
+
+test("a pending ruling tells the Referee what to do when it cannot ask: do not stop, do not assume", async () => {
+  // Seen live: in a session without a person, the host answers the question tool with "make
+  // reasonable assumptions" — an invented ruling, for a Referee. The notice must say otherwise.
+  const { dir, client, ctx, hooks, call } = await harness()
+  try {
+    await readyRun(call, "headless")
+    await fs.writeFile(path.join(dir, "docs", "design", "headless", "03-architecture.md"), Array.from({ length: 600 }, (_, i) => `l${i}`).join("\n"))
+    await call("design_respond", { slug: "headless", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    const notice = (client.prompts as any[]).find((p) => p?.sessionID === ctx.sessionID && promptText(p).includes("needing the user's decision"))
+    expect(notice).toBeTruthy()
+    const text = promptText(notice)
+    expect(text).toContain("Call the question tool NOW")
+    expect(text).toMatch(/non-interactive, do not stop and do not assume a ruling: leave every item pending/)
+    expect(text).toContain("continue whatever you were doing that does not depend on them")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
 
 test("a recorded artifact with a masked exit or contradictory output is flagged", async () => {
   const { dir, hooks, call, j } = await harness()
@@ -1585,11 +1615,16 @@ test("an interrupted execution does not consume the retry; a failed one does", a
     expect(st.dispatch.retries).toBe(1)
     expect(client.prompts.length).toBe(2)
     expect(promptText(client.prompts[1])).toContain("previous attempt was interrupted")
+    // The control: an interrupt the handler does answer, the user's, pauses the run at once. (Without
+    // it this test asserted only that nothing happened, which a removed handler also satisfies.)
+    await emit({ type: "session.execution.interrupted", data: { sessionID: child, reason: "user" } })
+    st = await readState(dir, "abrt")
+    expect(st).toMatchObject({ paused: true, paused_reason: "user_interrupt", dispatch: null })
   } finally {
     await hooks.dispose?.()
     await fs.rm(dir, { recursive: true, force: true })
   }
-})
+}, 30_000)
 
 test("recovery re-drives a turn the restart killed, and never touches another worktree's runs", async () => {
   const { dir, client, hooks, call } = await harness({}, { status: () => ({}) }) // nothing is busy
@@ -1652,6 +1687,35 @@ test("shell policy: child sessions get policy rules; destructive is denied", asy
   }
 })
 
+test("a blocklist refusal says why, and the hint about read-only git belongs to git refusals alone", async () => {
+  const { dir, hooks, call } = await harness()
+  try {
+    await readyRun(call, "hints")
+    await call("design_dispatch", { slug: "hints" })
+    const child = (await readState(dir, "hints")).dispatch.child_session_id
+    const refuse = async (command: string) => {
+      const event: any = { action: "shell", sessionID: child, resources: [command], effect: "allow" }
+      await hooks.permissionEvaluate(event)
+      expect(event.effect).toBe("deny")
+      return String(event.message)
+    }
+    expect(await refuse("git push --force origin master")).toMatch(/^Crucible guard: this command is refused: a repository-changing git command \(read-only git such as status, log, diff and show is allowed\)\.$/)
+    for (const [command, reason] of [
+      ['truncate -s 0 "$CRUCIBLE_SCRATCH/f"', "truncate -s 0 empties a file"],
+      ["find . -name '*.tmp' -delete", "find removes what it matches"],
+      ["rm -rf /", "it removes the filesystem root"],
+    ] as const) {
+      // Seen live: the git hint was appended to a refusal about truncate.
+      expect(await refuse(command)).toBe(`Crucible guard: this command is refused: ${reason}.`)
+    }
+    const logged = (await fs.readFile(path.join(dir, "docs", "design", "hints", ".crucible", "refusals.jsonl"), "utf8")).trim().split("\n").map((line) => JSON.parse(line))
+    expect(logged.map((r) => r.error)).toContain("Crucible guard: this command is refused: truncate -s 0 empties a file.")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
 const asked = (sessionID: string) => ({ type: "permission.asked", data: { id: "per_1", sessionID, action: "external_directory", resources: ["/etc/*"] } })
 
 test("permission.asked: guarded rejects for dispatched sessions only, with feedback", async () => {
@@ -1678,16 +1742,45 @@ test("permission.asked: guarded rejects for dispatched sessions only, with feedb
 test("permission.asked under ask: no reject, watchdog paused until replied", async () => {
   const { dir, client, hooks, call, emit } = await harness({ watchdogSweepMs: 20 })
   try {
-    // A window wide enough that a busy machine cannot let it elapse before the prompt is recorded.
-    await readyRun(call, "pk", { shell_policy: "ask", watchdog_ms: 600 })
+    const { watchdogs } = await import("../src/server/state")
+    // A window narrower than the silent wait below, so a clock that was not paused would fire in it.
+    await readyRun(call, "pk", { shell_policy: "ask", watchdog_ms: 150 })
     await call("design_dispatch", { slug: "pk" })
     const child = (await readState(dir, "pk")).dispatch.child_session_id
     await emit(asked(child))
     expect(client.rejects.length).toBe(0)
-    await sleep(300) // most of the window, with the turn silent: waiting on the user is not inactivity
+    // Paused the moment the prompt arrived, not when a queued job got round to it. (An independent
+    // review removed that line and this test still passed: it slept inside a window it never left.)
+    expect(watchdogs.get(child)?.pending.size).toBe(1)
+    await sleep(400) // several windows, with the turn silent: waiting on the user is not inactivity
     expect(client.aborts.length).toBe(0)
     expect(client.prompts.length).toBe(1)
     await emit({ type: "permission.replied", data: { sessionID: child, requestID: "per_1", reply: "once" } })
+    expect(watchdogs.get(child)?.pending.size).toBe(0)
+    await waitFor(() => client.aborts.length >= 1)
+    expect(client.aborts.length).toBeGreaterThanOrEqual(1)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("two permission prompts: answering one keeps the clock paused until the other is answered", async () => {
+  // Found by an independent review: the wait was one boolean, so the first reply released it.
+  const { dir, client, hooks, call, emit } = await harness({ watchdogSweepMs: 20 })
+  const { watchdogs } = await import("../src/server/state")
+  try {
+    await readyRun(call, "twoperm", { shell_policy: "ask", watchdog_ms: 150 })
+    await call("design_dispatch", { slug: "twoperm" })
+    const child = (await readState(dir, "twoperm")).dispatch.child_session_id
+    await emit(asked(child))
+    await emit({ type: "permission.asked", data: { id: "per_2", sessionID: child, action: "shell", resources: ["ls /etc"] } })
+    await emit({ type: "permission.replied", data: { sessionID: child, requestID: "per_1", reply: "once" } })
+    expect(watchdogs.get(child)?.pending.size).toBe(1)
+    await sleep(400)
+    expect(client.aborts.length).toBe(0)
+    await emit({ type: "permission.replied", data: { sessionID: child, requestID: "per_2", reply: "once" } })
+    expect(watchdogs.get(child)?.pending.size).toBe(0)
     await waitFor(() => client.aborts.length >= 1)
     expect(client.aborts.length).toBeGreaterThanOrEqual(1)
   } finally {
@@ -2619,7 +2712,10 @@ test("plugin options are per worktree", async () => {
 })
 
 test("the session registry forgets runs whose state is gone", async () => {
-  const { dir, hooks, call, j, ctx } = await harness({ recoverDelayMs: 20 })
+  // The sweep's own timer does the pruning. Its delay must outlast this setup on a loaded machine
+  // (state writes are flushed to disk), or the sweep runs before the second run is registered and
+  // the prune waited for below never comes.
+  const { dir, hooks, call, j, ctx } = await harness({ recoverDelayMs: 1500 })
   try {
     await readyRun(call, "kept")
     await readyRun(call, "gone")
@@ -3119,6 +3215,9 @@ test("interruptions that are not the user's leave the run alone: a superseded at
     expect(fresh.child_session_id).toBe(first.child_session_id)
     await emit({ type: "session.execution.interrupted", created: Date.parse(first.started_at), data: { sessionID: fresh.child_session_id, reason: "user" } })
     expect(await readState(dir, "notmine")).toMatchObject({ paused: false, dispatch: { attempt_id: fresh.attempt_id } })
+    // The control: the same event with the user's reason, on this attempt, pauses the run.
+    await emit({ type: "session.execution.interrupted", created: Date.now(), data: { sessionID: fresh.child_session_id, reason: "user" } })
+    expect(await readState(dir, "notmine")).toMatchObject({ paused: true, paused_reason: "user_interrupt" })
   } finally {
     await hooks.dispose?.()
     await fs.rm(dir, { recursive: true, force: true })
@@ -3135,7 +3234,148 @@ test("a permission prompt an unattended run rejects does not leave the watchdog 
     await emit(asked(child))
     // The prompt was refused with feedback (the agent's turn goes on), so the turn is being watched again.
     expect(client.rejects.length).toBe(1)
-    expect(watchdogs.get(child)?.waiting).toBe(false)
+    expect(watchdogs.get(child)?.pending.size).toBe(0)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("a report older than the dispatch in flight is the earlier turn's: a duplicate failure does not end the retry, a stale idle does not re-drive it", async () => {
+  // Found by an independent review: handlers matched a report to a dispatch by session id alone, and
+  // one child session serves every turn of a role, so the same failure delivered twice ended the
+  // retry the first delivery had just started.
+  // The host reports the child as running, so the recovery sweep leaves this turn alone on a slow machine.
+  let running: Record<string, any> = {}
+  const { dir, client, hooks, call, emit } = await harness({}, { status: () => running })
+  try {
+    await readyRun(call, "late")
+    await call("design_dispatch", { slug: "late" })
+    const child = (await readState(dir, "late")).dispatch.child_session_id
+    running = { [child]: {} }
+    const first = Date.now()
+    await emit({ type: "session.execution.failed", created: first, data: { sessionID: child, error: { type: "unknown", message: "overloaded" } } })
+    let st = await readState(dir, "late")
+    expect(st.dispatch).toMatchObject({ role: "architect", retries: 1 })
+    expect(client.prompts.length).toBe(2)
+    const attempt = st.dispatch.attempt_id
+    // The same failure, delivered again.
+    await emit({ type: "session.execution.failed", created: first, data: { sessionID: child, error: { type: "unknown", message: "overloaded" } } })
+    st = await readState(dir, "late")
+    expect(st.phase).toBe("designing")
+    expect(st.dispatch?.attempt_id).toBe(attempt)
+    // The aborted turn's idle, arriving once the retry is under way. The retry has shown activity,
+    // so nothing but the report's age tells it from this turn's own end.
+    await emit({ type: "session.status", data: { sessionID: child, status: { type: "busy" } } })
+    await emit({ type: "session.idle", created: first, data: { sessionID: child } })
+    st = await readState(dir, "late")
+    expect(st.dispatch?.attempt_id).toBe(attempt)
+    expect(st.stall_count).toBe(0)
+    expect(client.prompts.length).toBe(2)
+    // The control: the turn's own idle is read as the turn ending, and re-drives it.
+    await emit({ type: "session.idle", data: { sessionID: child } })
+    st = await readState(dir, "late")
+    expect(st.stall_count).toBe(1)
+    expect(st.dispatch?.attempt_id).not.toBe(attempt)
+    expect(client.prompts.length).toBe(3)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("a child of a root that became terminal is not re-driven by its own idle, and is not resumed alone", async () => {
+  // Found by an independent review: recovery knew it, the live path did not.
+  const { dir, client, hooks, call, emit, j } = await harness()
+  try {
+    await call("design_start", { system: "Pair", brief: "b", slug: "pair", mode: "fast", decompose: true, max_parallel: 2 })
+    await call("design_add_requirement", { slug: "pair", text: "System req", priority: "must" })
+    await call("design_confirm_requirements", { slug: "pair" })
+    await call("design_respond", { slug: "pair", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await call("design_begin_round", { slug: "pair" })
+    await call("design_submit_verdict", { slug: "pair", verdict_json: cleanVerdict(1, fullCov) })
+    await call("design_respond", { slug: "pair", response_json: JSON.stringify({ round: 1, design_revision: "v2", responses: [] }) })
+    const reqs = (ns: string) => [{ id: `${ns}-R-001`, text: "subsystem req", priority: "must", system_reqs: ["R-001"] }]
+    const manifest = {
+      system_slug: "pair",
+      version: 1,
+      max_parallel: 2,
+      subsystems: ["a", "b"].map((name) => ({ name, namespace: name.toUpperCase(), title: name, required: true, depends_on: [], domains: [], mode: "fast", requirements: reqs(name.toUpperCase()), provides: [], requires: [] })),
+      interfaces: [],
+      traceability: [{ system_req: "R-001", subsystems: ["a", "b"], subsystem_reqs: ["A-R-001", "B-R-001"] }],
+    }
+    expect(j(await call("design_decompose", { slug: "pair", decomposition_json: JSON.stringify(manifest) })).ok).toBe(true)
+    const b = (await readState(dir, "pair--b")).dispatch
+    expect((await readState(dir, "pair--a")).dispatch).toBeTruthy()
+    expect(b).toBeTruthy()
+    // One required child stops: the root is terminal while its sibling's turn is still in flight.
+    await call("design_stop", { slug: "pair--a" })
+    expect((await readState(dir, "pair")).phase).toBe("blocked")
+    const prompts = client.prompts.length
+    // The sibling's turn is a real one: it has shown activity, and now it ends.
+    await emit({ type: "session.status", data: { sessionID: b.child_session_id, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: b.child_session_id } })
+    const after = await readState(dir, "pair--b")
+    expect(after).toMatchObject({ phase: "stopped", stop_reason: "parent_terminal", dispatch: null })
+    expect(client.prompts.length).toBe(prompts)
+    const resumed = j(await call("design_resume", { slug: "pair--b" }))
+    expect(resumed.ok).toBe(false)
+    expect(resumed.error).toContain("resume the root instead")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("the edit guard decides on the file reached: a hardlink to the state, a symlink to a design artifact, and a differently cased .CRUCIBLE are all refused", async () => {
+  // Found by an independent review: the guard compared path strings, so `ln .crucible/state.json
+  // notes.md` then an edit of notes.md wrote the run's state.
+  const { dir, hooks, call, emit } = await harness()
+  const decide = async (sessionID: string, file: string) => {
+    const event: any = { action: "edit", sessionID: childOf, resources: [file], effect: "allow" }
+    await hooks.permissionEvaluate(event)
+    return event as { effect: string; message?: string }
+  }
+  let childOf = ""
+  try {
+    await readyRun(call, "alias")
+    await call("design_dispatch", { slug: "alias" })
+    childOf = (await readState(dir, "alias")).dispatch.child_session_id
+    const runDir = path.join(dir, "docs", "design", "alias")
+    const inside = (name: string) => path.join(runDir, name)
+    await fs.writeFile(inside("03-architecture.md"), "# design\n")
+    await fs.link(inside(".crucible/state.json"), inside("notes.md"))
+    const linked = await decide(childOf, inside("notes.md"))
+    expect(linked.effect).toBe("deny")
+    expect(linked.message).toContain("another name for")
+    expect(linked.message).toContain(".crucible")
+    const cased = await decide(childOf, inside(".CRUCIBLE/state.json"))
+    expect(cased.effect).toBe("deny")
+    const direct = await decide(childOf, inside(".crucible/state.json"))
+    expect(direct.effect).toBe("deny")
+    expect(direct.message).not.toContain("another name")
+    // The controls: the design itself, a new file, and the scratch directory are the agent's to write.
+    expect((await decide(childOf, inside("03-architecture.md"))).effect).toBe("allow")
+    expect((await decide(childOf, inside("04-decisions.md"))).effect).toBe("allow")
+    expect((await decide(childOf, path.join(os.tmpdir(), "opencode", "crucible", "alias", "x.txt"))).effect).toBe("allow")
+    await fs.rm(inside("notes.md"), { force: true })
+
+    // The Falsifier's rule, reached through a symlink: notes.txt is 03-architecture.md under another
+    // name. The Architect's turn ends with a design in place, so the loop moves on to the Falsifier.
+    await call("design_respond", { slug: "alias", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await emit({ type: "session.status", data: { sessionID: childOf, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: childOf } })
+    const falsifier = (await readState(dir, "alias")).dispatch
+    expect(falsifier.role).toBe("falsifier")
+    childOf = falsifier.child_session_id
+    await fs.symlink(inside("03-architecture.md"), inside("notes.txt"))
+    const viaLink = await decide(childOf, inside("notes.txt"))
+    expect(viaLink.effect).toBe("deny")
+    expect(viaLink.message).toContain("another name for the design artifact")
+    // A file of its own is still allowed.
+    await fs.rm(inside("notes.txt"), { force: true })
+    await fs.writeFile(inside("notes.txt"), "own\n")
+    expect((await decide(childOf, inside("notes.txt"))).effect).toBe("allow")
   } finally {
     await hooks.dispose?.()
     await fs.rm(dir, { recursive: true, force: true })

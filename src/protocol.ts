@@ -205,7 +205,11 @@ convergence. Evidence of class \`executable\` or \`model_checked\` recorded by a
 taken from a bash command that agent actually ran in the current turn: run it
 with the shell tool, then call \`design_record_evidence\` with the same
 \`command\`; the plugin records the captured output and exit code and ignores
-typed-in ones. A captured command that printed nothing and exited non-zero (a
+typed-in ones; and such a claim cannot cite an \`authoritative\` record, which is typed in by
+its recorder. Run the check on its own: not piped into another command, not inside a command
+substitution or a shell script, not followed by anything on a new line or before a status print
+that \`;\` or \`||\` separates from it, since each of those replaces or discards its exit code. A
+captured command that printed nothing and exited non-zero (a
 grep with no match) records exactly that: absence is evidence. Records of the
 other classes, and anything recorded by the Referee or the user, carry the text
 you supply. Each record also carries the workspace

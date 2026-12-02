@@ -92,7 +92,7 @@ function dispatchPrompt(state: any, role: string, first: boolean, opts: { design
 
 function armWatchdog(dir: string, slug: string, childID: string, timeout: number) {
   const now = Date.now()
-  watchdogs.set(childID, { last: now, persisted: now, dir, slug, timeout, tools: new Set(), waiting: false, started: false })
+  watchdogs.set(childID, { last: now, persisted: now, dir, slug, timeout, tools: new Set(), pending: new Set<string>(), started: false })
   startWatchdogSweeper()
 }
 
@@ -159,11 +159,19 @@ function clearWatchdog(childID: string) {
   if (watchdogs.size === 0) stopWatchdogSweeper()
 }
 
+let watchdogSweepPeriod = 0
+
+// One sweeper serves every loaded worktree, at the strictest period any of them asked for. A timer
+// already running at a longer period is replaced: an instance that asks for a faster sweep must get
+// it, not inherit the pace of whichever instance happened to start the timer first.
 function startWatchdogSweeper() {
-  if (watchdogSweeper) return
+  const period = watchdogSweepMs()
+  if (watchdogSweeper && period >= watchdogSweepPeriod) return
+  if (watchdogSweeper) clearInterval(watchdogSweeper)
+  watchdogSweepPeriod = period
   watchdogSweeper = setInterval(() => {
     void sweepWatchdogs()
-  }, watchdogSweepMs())
+  }, period)
   // Do not keep the host process alive solely for the sweeper.
   ;(watchdogSweeper as any)?.unref?.()
 }
@@ -172,6 +180,7 @@ export function stopWatchdogSweeper() {
   if (!watchdogSweeper) return
   clearInterval(watchdogSweeper)
   watchdogSweeper = null
+  watchdogSweepPeriod = 0
 }
 
 // Fire only for a child silent past its window.
@@ -179,7 +188,7 @@ async function sweepWatchdogs() {
   const now = Date.now()
   for (const [childID, w] of [...watchdogs]) {
     // Waiting on the user's permission is not inactivity; a running tool gets the longer window.
-    if (w.waiting || now - w.last < (w.tools.size ? Math.max(w.timeout, TOOL_WATCHDOG_MS) : w.timeout)) continue
+    if (w.pending.size || now - w.last < (w.tools.size ? Math.max(w.timeout, TOOL_WATCHDOG_MS) : w.timeout)) continue
     watchdogs.delete(childID)
     try {
       void withLock(await lockForRun(w.dir, w.slug), async () => {
@@ -280,8 +289,26 @@ export async function abortSessions(dir: string, state: any, onlyCurrent = false
   }
 }
 
+// A child of a terminal root is over with it, whatever reports in afterwards: recovery, an idle, a
+// failure or the watchdog must not re-drive its turn (a sibling still in flight when another
+// required child failed the root used to be re-dispatched by its own idle).
+async function stoppedByParent(dir: string, state: any): Promise<boolean> {
+  if (!state.parent_slug) return false
+  const root = await readState(dir, state.parent_slug)
+  if (!root || !TERMINAL.has(root.phase)) return false
+  state.dispatch = null
+  if (!TERMINAL.has(state.phase)) {
+    state.stopped_from = state.phase
+    state.phase = "stopped"
+    state.stop_reason = "parent_terminal"
+  }
+  await saveState(dir, state)
+  return true
+}
+
 // One retry per role, then give up with a terminal reason.
 async function retryOrFail(dir: string, state: any, dispatch: any, reason: string) {
+  if (await stoppedByParent(dir, state)) return
   // A paused or terminal run must never be re-dispatched or downgraded.
   if (TERMINAL.has(state.phase) || state.paused) {
     state.dispatch = null
@@ -411,6 +438,7 @@ export async function advance(dir: string, slug: string, allowRetry = true) {
   try {
     const state = await readState(dir, slug)
     if (!state) return
+    if (await stoppedByParent(dir, state)) return
     if (TERMINAL.has(state.phase) || state.paused) return
     if (state.dispatch) return
     if (state.phase === "eliciting" || state.phase === "awaiting_confirmation" || state.phase === "awaiting_decomposition") return
@@ -530,14 +558,16 @@ export async function onBusy(dir: string, childID: string) {
   })
 }
 
-export async function onIdle(dir: string, childID: string) {
+export async function onIdle(dir: string, childID: string, created?: number) {
   const slug = await resolveSlug(dir, undefined, childID)
   if (!slug) return
   await withLock(await lockForRun(dir, slug), async () => {
     const state = await readState(dir, slug)
     if (!state) return
     const d = state.dispatch
-    if (!d || d.child_session_id !== childID) return
+    // The idle of a turn the plugin already replaced, or one already handled, is not this turn's end.
+    if (!d || d.child_session_id !== childID || predates(d, created) || alreadyHandled(state, "end", created)) return
+    noteHandled(state, "end", created)
     const advanced = state.phase !== d.phase || state.design_revision !== d.revision
     // The in-memory flag covers the window before the first heartbeat write lands.
     const started = d.started === true || watchdogs.get(childID)?.started === true
@@ -566,12 +596,35 @@ export async function onIdle(dir: string, childID: string) {
   })
 }
 
-export async function onSessionError(dir: string, childID: string, error: any) {
+// The same child session serves every turn of a role, so a report is matched to a dispatch by
+// session alone unless its age is read too. The host stamps every event with its creation time and
+// the plugin stamps a dispatch when it is made: a report older than the dispatch in flight is the
+// earlier turn's, whether it is a duplicate or one that waited on the lock while the retry began.
+// Without this, one delivered failure ended the retry that the first one had just started.
+function predates(dispatch: any, created?: number): boolean {
+  const since = Date.parse(dispatch?.started_at || "")
+  return !!(created && since && created < since)
+}
+
+// A report is handled once. Two deliveries of one can land in the same millisecond the retry began
+// in, too close for its age to tell them apart, so a run also remembers the stamp of the last report
+// of each kind it handled. Kept on the run, it holds across plugin instances as well.
+type Report = "end" | "failed" | "interrupted"
+function alreadyHandled(state: any, kind: Report, created?: number): boolean {
+  return created != null && state.handled?.[kind] === created
+}
+function noteHandled(state: any, kind: Report, created?: number) {
+  if (created == null) return
+  state.handled = { ...(state.handled || {}), [kind]: created }
+}
+
+export async function onSessionError(dir: string, childID: string, error: any, created?: number) {
   const slug = await resolveSlug(dir, undefined, childID)
   if (!slug) return
   await withLock(await lockForRun(dir, slug), async () => {
     const state = await readState(dir, slug)
-    if (!state || !state.dispatch || state.dispatch.child_session_id !== childID) return
+    if (!state || !state.dispatch || state.dispatch.child_session_id !== childID || predates(state.dispatch, created) || alreadyHandled(state, "failed", created)) return
+    noteHandled(state, "failed", created)
     clearWatchdog(childID)
     await retryOrFail(dir, state, state.dispatch, `session_error${error?.type ? `: ${error.type}` : ""}`)
   })
@@ -592,9 +645,8 @@ export async function onSessionInterrupted(dir: string, childID: string, reason:
   await withLock(await lockForRun(dir, slug), async () => {
     const state = await readState(dir, slug)
     const d = state?.dispatch
-    if (!state || !d || d.child_session_id !== childID) return
-    const since = Date.parse(d.started_at || "") || 0
-    if (created && since && created < since) return
+    if (!state || !d || d.child_session_id !== childID || predates(d, created) || alreadyHandled(state, "interrupted", created)) return
+    noteHandled(state, "interrupted", created)
     // A reason the plugin does not know (or none) is not guessed at: the watchdog still covers the turn.
     if (reason !== "user" && reason !== "inactivity") return
     clearWatchdog(childID)
@@ -657,20 +709,7 @@ export async function recoverRuns(dir: string) {
       await withLock(await lockForRun(dir, slug), async () => {
         const state = await readState(dir, slug)
         if (!state || !state.dispatch) return
-        // A child of a terminal root must not be revived by recovery.
-        if (state.parent_slug) {
-          const root = await readState(dir, state.parent_slug)
-          if (root && TERMINAL.has(root.phase)) {
-            state.dispatch = null
-            if (!TERMINAL.has(state.phase)) {
-              state.stopped_from = state.phase
-              state.phase = "stopped"
-              state.stop_reason = "parent_terminal"
-            }
-            await saveState(dir, state)
-            return
-          }
-        }
+        if (await stoppedByParent(dir, state)) return
         if (TERMINAL.has(state.phase)) {
           state.dispatch = null
           await saveState(dir, state)

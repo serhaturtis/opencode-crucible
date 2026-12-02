@@ -12,6 +12,7 @@ import {
   citesConstraint,
   classifyFinding,
   countNewGate,
+  DECISION_WINDOW,
   decidePhase,
   destructiveReason,
   downgradeUnbackedEvidence,
@@ -2278,5 +2279,210 @@ describe("shell guard, calibrated", () => {
     ]) {
       expect(isDestructive(cmd)).toBe(false)
     }
+  })
+})
+
+describe("shell guard, read as a shell reads it", () => {
+  // Found by an independent review: the guard matched raw text, so a quoted program word was
+  // invisible to it, and quoted prose was read as a command.
+  test("a program is the same program however it is spelled", () => {
+    for (const cmd of [
+      `"rm" -rf /`, `'rm' -rf /`, `r''m -rf /`, `r'm' -rf /`, `"rm" -rf .git`, `'rm' -rf ~`,
+      "rm$IFS -rf /", "rm${IFS}-rf /", `x=/; rm -rf $x`, `x=/; rm -rf "$x"`, `d=.git; rm -rf $d`, `rm -rf "$NOWHERE/x"`,
+    ]) {
+      expect(isDestructive(cmd)).toBe(true)
+    }
+    for (const cmd of [`"git" push`, `gi''t push`, `g\\it push`, `g=git; $g push`, `g=git; \${g} push`]) {
+      expect(changesGit(cmd)).toBe(true)
+    }
+    expect(destructiveReason("$NOWHERE push")).toContain("hidden behind an expansion")
+    expect(destructiveReason(`rm -rf "$NOWHERE/x"`)).toContain("cannot read")
+  })
+
+  test("prose that mentions a command is not the command", () => {
+    for (const cmd of [`echo "git push"`, `echo 'rm -rf /'`, `grep -rn "rm -rf /" docs/`, `grep -c 'git push' Makefile`, "cat > notes.md <<EOF\nrm -rf /\nEOF", `echo "truncate -s 0 f"`]) {
+      expect(isDestructive(cmd)).toBe(false)
+      expect(changesGit(cmd)).toBe(false)
+    }
+  })
+
+  test("the forms that hide a program or a target are read through", () => {
+    for (const cmd of [
+      `find . -exec sh -c 'rm -rf /' +`, "bash <<EOF\nrm -rf /\nEOF", "truncate --size 0 f", "truncate -s=0 f",
+      "tee /dev/sda < /etc/passwd", "cp /dev/zero /dev/sda", "> /dev/./sda", "xargs -I{} sh -c 'git push'", "timeout 30 sh -c 'git push'",
+    ]) {
+      expect(isDestructive(cmd)).toBe(true)
+    }
+  })
+
+  test("the listing forms of git commands that can also write are read-only; the writing forms are not", () => {
+    for (const cmd of [
+      "git tag -l", "git tag", "git tag -n", "git tag -l 'v1.*'", "git config --get user.name", "git config user.name", "git config --list",
+      "git branch -a", "git branch --list", "git stash list", "git stash show", "git reflog", "git reflog show", "git worktree list",
+      "git ls-remote", "git remote get-url origin", "git notes list",
+    ]) {
+      expect(changesGit(cmd)).toBe(false)
+    }
+    for (const cmd of ["git tag -a v1 -m x", "git config user.name x", "git config --add x y", "git config user.name=x", "git branch -d x", "git branch main", "git stash drop", "git reflog expire", "git worktree add x"]) {
+      expect(changesGit(cmd)).toBe(true)
+    }
+  })
+
+  test("the plugin's own state is not writable through the shell", () => {
+    for (const cmd of [
+      "echo '{}' > docs/design/x/.crucible/state.json", "cat >> .CRUCIBLE/refusals.jsonl", "tee .crucible/state.json", "cp a.md .crucible/b",
+      "ln .crucible/state.json notes.md", "mv .crucible/state.json x", "sed -i s/a/b/ .crucible/state.json", "truncate -s 1 .crucible/state.json",
+      "echo x > docs/design/x/a/../.crucible/state.json",
+    ]) {
+      expect(isDestructive(cmd)).toBe(true)
+    }
+    expect(destructiveReason("ln .crucible/state.json notes.md")).toContain("links the plugin's own state")
+    expect(destructiveReason("mv .crucible/state.json x")).toContain("moves the plugin's own state")
+    // Reading it is ordinary: the Falsifier checks the board and the refusal log.
+    for (const cmd of ["cat .crucible/state.json", "ls -la .crucible", "cat docs/design/x/.crucible/commands.jsonl | head -20", "cp .crucible/state.json /tmp/x"]) {
+      expect(isDestructive(cmd)).toBe(false)
+    }
+  })
+
+  test("the agent's own directories are where a recursive removal is housekeeping", () => {
+    const scratch = "/tmp/opencode/crucible/r"
+    const env = { vars: { CRUCIBLE_SCRATCH: scratch }, own: [scratch] }
+    expect(isDestructive(`rm -rf "$CRUCIBLE_SCRATCH/tmp"`, env)).toBe(false)
+    expect(isDestructive(`rm -rf "$CRUCIBLE_SCRATCH"`, env)).toBe(false)
+    expect(isDestructive("rm -rf ./build", env)).toBe(false)
+    expect(isDestructive("rm -rf ../x", env)).toBe(false)
+    // Outside them an absolute path is refused, and so is a path nobody can read.
+    expect(isDestructive("rm -rf /tmp/elsewhere", env)).toBe(true)
+    expect(isDestructive(`rm -rf "$CRUCIBLE_SCRATCH/tmp"`)).toBe(true)
+    expect(isDestructive(`rm -rf "$CRUCIBLE_SCRATCH/../r2"`, env)).toBe(true)
+    // The plugin's own state is not the agent's, even inside its run directory.
+    const run = "/w/docs/design/r"
+    const vars = { ...env.vars, CRUCIBLE_WORKTREE: "/w" }
+    expect(isDestructive(`cat x > "$CRUCIBLE_WORKTREE/docs/design/r/.crucible/state.json"`, { vars, own: [scratch, run] })).toBe(true)
+  })
+})
+
+describe("evidence: masks the earlier rules missed", () => {
+  const problem = (command: string, extra: any = {}) => evidenceProblem({ command, exit_code: 0, output_preview: "ok", ...extra })
+
+  test("a command on a new line, a reset status before a trailer, a check in a script or a substitution", () => {
+    for (const command of [
+      "false\ntrue", "false\n:", "false\nexit 0", "false\necho done", 'false; true; echo "exit=$?"', 'false || :; echo "exit=$?"',
+      'false; echo x; echo "exit=$?"', 'sh -c "false || true"',
+    ]) {
+      expect(problem(command)).toContain("masks")
+    }
+    for (const command of [`bash -c "cargo test | tail -5"`, `sh -c 'pytest -q | head -3'`, "git diff --exit-code | cat", "echo $(cargo test | tail -5)"]) {
+      expect(problem(command)).toContain("pipe")
+    }
+    expect(problem("echo $(./check.sh) | cat")).toContain("command substitution")
+    expect(problem("echo `pytest -q`")).toContain("command substitution")
+  })
+
+  test("an honest trailer, an assignment that keeps a check's status, and an inspection stay clean", () => {
+    expect(problem(`cd sub && go test ./...; echo "v2-exit=$?"`, { output_preview: "ok\nv2-exit=0\n" })).toBeNull()
+    expect(problem("x=$(pytest -q)")).toBeNull()
+    expect(problem(`files=$(grep -l x .) && echo "$files"`)).toBeNull()
+    expect(problem("git log --oneline | head -5")).toBeNull()
+    expect(problem(`echo "$(grep -c x f.md)"`)).toBeNull()
+  })
+
+  test("a record typed in as authoritative cannot back an executable or model_checked claim", () => {
+    const s = readyState()
+    s.evidence.push({ id: "E-1", round: 1, class: "authoritative", captured: false, recorded_by: "falsifier", output_preview: "typed in" })
+    const executable = { class: "executable", verification: "verified", artifact_id: "E-1" }
+    expect(unbackedReason(s, executable, { independentOf: "falsifier", round: 1 })).toContain("authoritative record")
+    expect(unbackedReason(s, { class: "model_checked", verification: "verified", artifact_id: "E-1" })).toContain("authoritative record")
+    expect(unbackedReason(s, { class: "authoritative", verification: "verified", artifact_id: "E-1" })).toBeNull()
+    // A captured command whose exit status the host never reported is not a result either.
+    s.evidence.push({ id: "E-2", round: 1, class: "executable", captured: true, exit_code: null, recorded_by: "falsifier" })
+    expect(unbackedReason(s, { class: "executable", verification: "verified", artifact_id: "E-2" })).toContain("exit status was not captured")
+    // As the verdict handler does: the downgrade runs before the ladder classifies.
+    const v = verdict({ findings: [finding({ evidence: executable })] })
+    downgradeUnbackedEvidence(s, v)
+    expect(v.findings[0].evidence.verification).not.toBe("verified")
+    expect(classifyFinding(s, v.findings[0]).status).not.toBe("binding")
+  })
+})
+
+describe("validation: citations and ids are exact", () => {
+  test("a constraint id is a defined one exactly", () => {
+    const doc = "# Constraints\n- C-10: no external calls on the request path\n"
+    expect(citesConstraint(doc, "C-10")).toBe(true)
+    expect(citesConstraint(doc, "C-1")).toBe(false)
+    expect(citesConstraint("free text without ids", "anything")).toBe(true)
+  })
+
+  test("a blank artifact_ref is no citation", () => {
+    const s = readyState()
+    expect(verdictProblems(s, verdict({ findings: [finding({ artifact_ref: "   " })] }), { artifactExists: () => false }).join("\n")).toContain("artifact_ref is blank")
+    expect(classifyFinding(s, finding({ artifact_ref: "   " })).status).toBe("rejected_noise")
+    expect(countNewGate(verdict({ findings: [finding({ artifact_ref: "  " })] }))).toBe(0)
+  })
+
+  test("a response's finding_id is a string, not something that stringifies to one", () => {
+    const s = readyState()
+    s.round = 1
+    s.verdicts[1] = verdict({ findings: [finding({ id: "F-001" })] })
+    applyValidation(s, 1, s.verdicts[1], null)
+    const bad = responseProblems(s, { round: 1, responses: [{ finding_id: ["F-001"], disposition: "fix" }] }, false)
+    expect(bad.join("\n")).toContain("finding_id must be a non-empty string")
+    expect(responseProblems(s, { round: 1, responses: [{ finding_id: "F-001", disposition: "fix" }] }, false)).toEqual([])
+  })
+})
+
+describe("the verification pass needs a clean board", () => {
+  // The sequence design_submit_verdict runs for the verification verdict.
+  const verifyExamining = (s: any, examined: string[]) => {
+    s.round++
+    const v = verdict({ round: s.round, findings: [], coverage: { ...fullCoverage, examined } })
+    s.verdicts[s.round] = v
+    s.coverage.examined = recentlyExamined(s)
+    refreshCoverage(s)
+    applyValidation(s, s.round, v, null)
+    return settleVerification(s)
+  }
+  const twiceFixed = () => {
+    const s = readyState("standard", 8)
+    const others = REQUIRED_DIMENSIONS.filter((d) => d !== "security")
+    s.round = 1
+    runRound(s, verdict({ round: 1, findings: [finding({ id: "F-001" })], coverage: { ...fullCoverage, examined: ["security"] } }), { responses: [{ finding_id: "F-001", disposition: "fix" }] })
+    s.round = 2
+    runRound(s, verdict({ round: 2, findings: [finding({ id: "F-002" })], coverage: { ...fullCoverage, examined: others } }), { responses: [{ finding_id: "F-002", disposition: "fix" }] })
+    expect(s.verify?.target).toBe("accepted_with_reservations")
+    expect(s.coverage.gaps).toEqual([])
+    return { s, others }
+  }
+  test("an acceptance does not stand on a verification round that slides the examined window off a dimension", () => {
+    const { s, others } = twiceFixed()
+    // Security was examined in round 1 only; after the verification round the window of the last k rounds no longer reaches it.
+    expect(verifyExamining(s, others)).toBe("responding")
+    expect(s.coverage.gaps).toEqual(["security"])
+  })
+  test("the same round with every dimension examined accepts", () => {
+    const { s } = twiceFixed()
+    expect(verifyExamining(s, [...REQUIRED_DIMENSIONS])).toBe("accepted_with_reservations")
+  })
+})
+
+describe("hand-off: decisions are windowed", () => {
+  test("the newest standing decisions in full, older ones as their text, superseded ones as ids; the Falsifier sees none", () => {
+    // An independent review measured the Architect's hand-off doubling between the fourth and the
+    // twentieth round on the decisions alone: every one was carried in full, every round.
+    const s = readyState()
+    s.decisions = Array.from({ length: 25 }, (_, i) => ({ id: `D-${i + 1}`, decision: `decision ${i + 1}`, rationale: "why", alternatives: ["a"], status: i === 3 ? "superseded" : "accepted" }))
+    const architect: any = handoff(s, "architect")
+    const summaries = architect.decisions.filter((d: any) => d.summary_only)
+    expect(summaries.map((d: any) => d.id)).toEqual(["D-1", "D-2", "D-3", "D-5", "D-6", "D-7", "D-8", "D-9"])
+    expect(summaries[0]).toEqual({ id: "D-1", decision: "decision 1", summary_only: true })
+    const full = architect.decisions.filter((d: any) => !d.summary_only)
+    expect(full.length).toBe(DECISION_WINDOW)
+    expect(full.map((d: any) => d.id)).toEqual(Array.from({ length: DECISION_WINDOW }, (_, i) => `D-${i + 10}`))
+    expect(full[0]).toMatchObject({ id: "D-10", rationale: "why", alternatives: ["a"] })
+    expect(architect.superseded_decisions).toEqual(["D-4"])
+    expect(handoff(s, "falsifier").decisions).toEqual([])
+    // Few enough decisions: everything in full.
+    s.decisions = s.decisions.slice(0, 5)
+    expect(handoff(s, "architect").decisions.filter((d: any) => d.summary_only)).toEqual([])
   })
 })

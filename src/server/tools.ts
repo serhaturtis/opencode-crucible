@@ -937,10 +937,18 @@ const DESIGN_GET_CONTEXT = tool({
     let role: "architect" | "falsifier" = args.role || "architect"
     if (state.sessions?.architect === ctx.sessionID) role = "architect"
     else if (state.sessions?.falsifier === ctx.sessionID) role = "falsifier"
-    const loose = state.decompose && !state.parent_slug && state.subsystems.length ? await rootLooseEnds(ctx.directory, state) : undefined
-    return JSON.stringify(handoff(state, role, { designDir: relDesignDir(ctx.directory, slug), shellPolicy: effectiveShellPolicy(state, ctx.directory), looseEnds: loose, scratchDir: runScratch(slug) }), null, 2)
+    // Loose ends are the Falsifier's to check for cross-subsystem gaps; only its prompt reads them.
+    const loose = state.decompose && !state.parent_slug && state.subsystems.length && role === "falsifier" ? await rootLooseEnds(ctx.directory, state) : undefined
+    return serializeHandoff(handoff(state, role, { designDir: relDesignDir(ctx.directory, slug), shellPolicy: effectiveShellPolicy(state, ctx.directory), looseEnds: loose, scratchDir: runScratch(slug) }))
   },
 })
+
+// A hand-off is serialized with one top-level key a line: as readable to a model as indented JSON,
+// without the indentation, which was a tenth of its tokens on every call.
+function serializeHandoff(value: any): string {
+  return `{
+${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}: ${JSON.stringify(item)}`).join(",\n")}\n}`
+}
 
 const DESIGN_PAUSE = tool({
   description: "Pause the run (user interrupt).",
@@ -989,6 +997,11 @@ const DESIGN_RESUME = tool({
         const wasPaused = state.paused === true
         const wasTerminal = TERMINAL.has(state.phase)
         if (!wasPaused && !wasTerminal) return JSON.stringify({ ok: false, error: "Run is not paused or terminal." }, null, 2)
+        // A subsystem is resumed through its root: alone under a terminal root it could only stop again.
+        if (state.parent_slug) {
+          const root = await readState(ctx.directory, state.parent_slug)
+          if (root && TERMINAL.has(root.phase)) return JSON.stringify({ ok: false, error: `Its root run '${state.parent_slug}' is terminal (${root.phase}); resume the root instead.` }, null, 2)
+        }
         state.paused = false
         state.paused_reason = null
         if (wasTerminal) {

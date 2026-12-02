@@ -1,6 +1,6 @@
 // Pure run grouping and sidebar visibility. Kept apart from tui.ts so it can be tested
 // without the OpenTUI runtime. Nothing here reads or writes design files.
-import { TERMINAL, allEscalations, isGating, isPendingEscalation, isSettled } from "./shared.ts"
+import { ACCEPTED_TERMINAL, TERMINAL, allEscalations, isGating, isPendingEscalation, isSettled } from "./shared.ts"
 
 export { TERMINAL }
 
@@ -241,7 +241,7 @@ export function sidebarLines(d: SidebarData, frame: string, now = Date.now(), st
     if (deliveryPending(s)) return "delivery pending"
     if (s.paused) return "paused"
     const phase = String(s.phase || "?")
-    if (phase === "converged" || phase === "accepted_with_reservations") return "done"
+    if (ACCEPTED_TERMINAL.has(phase)) return "done"
     if (phase === "designing") return s.dispatch ? "working" : "waiting"
     if (phase === "responding" || phase === "falsifying" || phase === "verifying") return "review"
     if (phase === "eliciting") return "awaiting you"

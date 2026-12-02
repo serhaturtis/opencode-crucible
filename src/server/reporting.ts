@@ -141,7 +141,11 @@ export async function notifyEscalations(dir: string, state: any) {
       `design_decide with { finding_id, decision: "resolved" | "accepted_risk" | "reopen" }. For a notice (not a finding), ` +
       `offer "Acknowledge" / "Leave for now"; acknowledging calls design_decide with { finding_id: <the id>, decision: ` +
       `"accepted_risk" } and silences it until its situation changes (it does not bypass the gate). Add slug ` +
-      `"${state.slug}" if an id is ambiguous. If a ruling changes what a requirement says, amend it with design_amend_requirement. Do not revise the design yourself.`,
+      `"${state.slug}" if an id is ambiguous. If a ruling changes what a requirement says, amend it with design_amend_requirement. Do not revise the design yourself. ` +
+      // A session without a person at the console cannot ask: the host then tells the model to "make
+      // reasonable assumptions", which for a Referee would be an invented ruling. Seen live.
+      `If the question tool reports that this session is non-interactive, do not stop and do not assume a ruling: ` +
+      `leave every item pending, say in your reply which items wait for the user, and continue whatever you were doing that does not depend on them.`,
   )
   if (!delivered) {
     for (const e of fresh) e.delivery_error = "referee prompt failed"
