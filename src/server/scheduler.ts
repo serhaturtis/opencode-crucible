@@ -349,6 +349,24 @@ export function isInheritModel(ref: any) {
   return /^(|inherit|default|none)$/i.test(String(ref ?? "").trim())
 }
 
+// Give every agent session of the run the current policy's rules. Called when the policy changes:
+// a reused session otherwise gets them at its next dispatch, and a turn already in flight went on
+// asking under the old rules while the plugin, reading the run, refused every ask (seen live: a run
+// switched from `ask` to `guarded` mid-turn, and the Falsifier lost its shell for the whole turn).
+export async function syncSessionPolicies(dir: string, state: any) {
+  const policy = effectiveShellPolicy(state, dir)
+  const client = api(dir)
+  for (const [role, sid] of Object.entries(state.sessions || {})) {
+    if (!sid || !(state.managed_sessions || []).includes(sid) || state.session_policy?.[role] === policy) continue
+    try {
+      await client.session.update({ sessionID: sid, permissions: sessionPermissions(policy) })
+      state.session_policy = { ...(state.session_policy || {}), [role]: policy }
+    } catch {
+      // the session is gone: the next dispatch makes a new one under the current policy
+    }
+  }
+}
+
 async function dispatchRole(dir: string, state: any, role: string, retries = 0) {
   const client = api(dir)
   const model = parseModelRef(state.models?.[role])

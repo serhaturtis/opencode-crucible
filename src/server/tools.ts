@@ -10,7 +10,7 @@ import { runScratch } from "./guards"
 import { designDir, relDesignDir } from "../paths.ts"
 import { PROTOCOL } from "../protocol"
 import { finalizeTerminal, notifyEscalations, pendingEscalations, statusOf, toastProgress, writeOpenIssues } from "./reporting"
-import { abortSessions, advance, afterRunChange, isInheritModel, parseModelRef, pumpChildren } from "./scheduler"
+import { abortSessions, advance, afterRunChange, isInheritModel, parseModelRef, pumpChildren, syncSessionPolicies } from "./scheduler"
 import { GATE_SEVERITIES, TERMINAL, isAcceptedTerminal, isSettled } from "../shared.ts"
 import { effectiveShellPolicy, effectiveWatchdogMs, lockKey, shellRuns, watchdogs, withLock } from "./state"
 import { artifactRefResolves, bindSession, boundRunsIn, constraintsDoc, lookupSlugs, readCommands, readRefusals, readState, requireState, resolveSlug, saveState, specSize, stateDamage, worktreeSlugs, writeJsonAtomic, writeRequirements } from "./store"
@@ -197,6 +197,8 @@ const DESIGN_CONFIG = tool({
         // A new inactivity window applies to the turn already in flight.
         const live = state.dispatch?.child_session_id ? watchdogs.get(state.dispatch.child_session_id) : null
         if (live && args.watchdog_ms) live.timeout = effectiveWatchdogMs(state, ctx.directory)
+        // So does a new shell policy: the agents' sessions take its rules now, not at their next dispatch.
+        if (args.shell_policy) await syncSessionPolicies(ctx.directory, state)
         await saveState(ctx.directory, state)
         // A larger parallelism cap can start waiting subsystems now.
         if (args.max_parallel && (state.subsystems || []).length) await pumpChildren(ctx.directory, slug)

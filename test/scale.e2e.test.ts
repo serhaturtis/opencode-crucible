@@ -3493,3 +3493,31 @@ test("decomposition creates no subsystem over a damaged state file", async () =>
     await fs.rm(dir, { recursive: true, force: true })
   }
 }, 30_000)
+
+test("a shell policy change reaches a session whose turn is in flight at once, and is not sent again", async () => {
+  // Seen live: a run was switched from `ask` to `guarded` while the Falsifier's turn was under way.
+  // The session kept the `ask` rules until its next dispatch, so the host went on asking, and the
+  // plugin, reading the run as `guarded`, refused every ask: no shell for the rest of the turn.
+  const { dir, client, hooks, call, emit } = await harness()
+  try {
+    await readyRun(call, "livepolicy", { shell_policy: "ask" })
+    await call("design_dispatch", { slug: "livepolicy" })
+    const architect = (await readState(dir, "livepolicy")).dispatch.child_session_id
+    const permUpdates = () => client.updates.filter((u: any) => u.permissions && u.sessionID === architect)
+    expect(permUpdates().length).toBe(0)
+    await call("design_config", { slug: "livepolicy", shell_policy: "guarded" })
+    const ups = permUpdates()
+    expect(ups.length).toBe(1)
+    expect(hasRule(ups[0].permissions, "shell", "*", "allow")).toBe(true)
+    expect(hasRule(ups[0].permissions, "external_directory", "*", "deny")).toBe(true)
+    expect((await readState(dir, "livepolicy")).session_policy.architect).toBe("guarded")
+    // The next dispatch of the same session does not send them again.
+    await emit({ type: "session.status", data: { sessionID: architect, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: architect } })
+    expect((await readState(dir, "livepolicy")).dispatch?.child_session_id).toBe(architect)
+    expect(permUpdates().length).toBe(1)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
