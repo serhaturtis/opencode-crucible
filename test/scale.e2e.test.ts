@@ -1461,15 +1461,21 @@ test("a subsystem that stalls out blocks its root, and the retry prompt nudges t
   try {
     await decomposeTwo(call, "stall")
     const child = (await readState(dir, "stall--a")).dispatch.child_session_id
+    await emit({ type: "session.status", data: { sessionID: child, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: child } })
+    // Re-dispatched after a turn that ended without design_respond.
+    const last = client.prompts[client.prompts.length - 1]
+    expect(last.sessionID).toBe(child)
+    expect(promptText(last)).toContain("ended without calling design_respond")
+    // A second turn that ends the same way replaces the session: it has never completed one.
+    await emit({ type: "session.status", data: { sessionID: child, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: child } })
+    const fresh = (await readState(dir, "stall--a")).dispatch.child_session_id
+    expect(fresh).not.toBe(child)
+    // The fresh session gets the same two chances, and only then is the subsystem given up.
     for (let i = 0; i < 2; i++) {
-      await emit({ type: "session.status", data: { sessionID: child, status: { type: "busy" } } })
-      await emit({ type: "session.idle", data: { sessionID: child } })
-      if (i === 0) {
-        // Re-dispatched after a turn that ended without design_respond.
-        const last = client.prompts[client.prompts.length - 1]
-        expect(last.sessionID).toBe(child)
-        expect(promptText(last)).toContain("ended without calling design_respond")
-      }
+      await emit({ type: "session.status", data: { sessionID: fresh, status: { type: "busy" } } })
+      await emit({ type: "session.idle", data: { sessionID: fresh } })
     }
     const a = await readState(dir, "stall--a")
     expect(a.phase).toBe("no_progress")

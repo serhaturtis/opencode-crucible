@@ -316,12 +316,13 @@ async function forgetSession(dir: string, state: any, role: string) {
   await saveState(dir, state)
 }
 
-// A role's child session that has never completed a turn, and has now failed again, is replaced
-// by a fresh one, once. What is wrong with such a session is wrong with the session: on another
-// machine a child created from inside a convergence handler had none of the plugin's tools, and
-// every retry in it failed alike for seven hours, though its sibling sessions were fine. A session
-// that has completed a turn is never replaced (its context is the role's memory), and two fresh
-// sessions failing the same way is the run's answer, not the session's.
+// A role's child session that has never completed a turn, and has now twice ended one without its
+// tool call, is replaced by a fresh one, once. What is wrong with such a session is wrong with the
+// session: on another machine a child created from inside a convergence handler had none of the
+// plugin's tools, and every turn in it failed alike for seven hours, though its sibling sessions
+// were fine. A session that has completed a turn is never replaced (its context is the role's
+// memory), and two fresh sessions failing the same way is the run's answer, not the session's.
+// The inactivity window keeps its own contract: one retry, then no_progress.
 async function restartInFreshSession(dir: string, state: any, role: string, why: string): Promise<boolean> {
   if (state.session_ok?.[role] === true || state.fresh_session?.[role]) return false
   state.fresh_session = { ...(state.fresh_session || {}), [role]: why }
@@ -356,16 +357,6 @@ async function retryOrFail(dir: string, state: any, dispatch: any, reason: strin
       } catch (error: any) {
         await failRun(dir, state, `${reason}; retry failed: ${error?.message || String(error)}`)
       }
-    }
-    return
-  }
-  if (await restartInFreshSession(dir, state, dispatch.role, reason)) {
-    state.dispatch = null
-    await saveState(dir, state)
-    try {
-      await dispatchRole(dir, state, dispatch.role, 1)
-    } catch (error: any) {
-      await failRun(dir, state, `${reason}; a fresh session failed too: ${error?.message || String(error)}`)
     }
     return
   }

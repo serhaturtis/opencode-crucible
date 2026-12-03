@@ -97,7 +97,9 @@ Dispatched agents run unattended, so the plugin sets their boundaries:
 - The Falsifier never edits the design; the Architect never edits the review log.
 - Read-only git only; destructive and repository-changing commands are refused, as is `rm -rf .git`.
 - A turn that goes silent past the inactivity window (default 10 minutes, longer while a tool runs)
-  is aborted and retried once. Processes a turn leaves behind are killed when it ends, as long as
+  is aborted and retried once. A child session that has never completed a turn and twice ended one
+without its tool call is replaced by a fresh session, once. Processes a turn leaves behind are
+killed when it ends, as long as
 they kept the environment the turn started them with; one that sheds it survives.
 
 It is a guard, not a sandbox: commit your work before a run.
