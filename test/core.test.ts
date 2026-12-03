@@ -2486,3 +2486,38 @@ describe("hand-off: decisions are windowed", () => {
     expect(handoff(s, "architect").decisions.filter((d: any) => d.summary_only)).toEqual([])
   })
 })
+
+describe("shell guard: a lookup runs nothing", () => {
+  test("command -v of a name held in a variable is allowed; command without -v still runs what it is given", () => {
+    // Seen live: `for t in python3 psql; do command -v "$t"; done` was refused as a hidden program.
+    expect(isDestructive('for t in python3 psql; do command -v "$t"; done')).toBe(false)
+    expect(isDestructive('command -V "$git"')).toBe(false)
+    expect(changesGit("command -v git")).toBe(false)
+    expect(changesGit("command git push")).toBe(true)
+    expect(isDestructive('command "$x"')).toBe(true)
+  })
+})
+
+describe("open issues: what the final revision fixed after the last verdict", () => {
+  test("an acceptance lists the last round's fixes as not reviewed again", () => {
+    // Seen live: a run ended accepted_with_reservations with "residual findings: none", because the
+    // last round's minors had been fixed in the final revision and never reviewed again.
+    const s = readyState()
+    s.phase = "accepted_with_reservations"
+    s.round = 4
+    s.design_revision = "v5"
+    s.open_findings = [
+      finding({ id: "F-027", severity: "minor", round: 4, status: "resolved", disposition: "fix", claim: "fixed late" }),
+      finding({ id: "F-028", severity: "minor", round: 3, status: "resolved", disposition: "fix", claim: "fixed and reviewed" }),
+      finding({ id: "F-029", severity: "minor", round: 4, status: "accepted_risk", claim: "a risk" }),
+    ]
+    const md = renderOpenIssues(s)
+    expect(md).toContain("## Fixed in the final revision, not reviewed again")
+    expect(md).toContain("fixed in v5 after it was filed")
+    expect(md).toContain("| F-027 | minor | data | resolved | fixed late |")
+    expect(md).not.toContain("fixed and reviewed")
+    // A run still going has no final revision.
+    s.phase = "designing"
+    expect(renderOpenIssues(s)).not.toContain("fixed in v5 after it was filed")
+  })
+})

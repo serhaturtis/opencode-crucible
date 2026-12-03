@@ -337,6 +337,9 @@ export function run(s: Simple, vars: Record<string, string>): Run | null {
     const { text: value, unknown } = resolve(text, vars)
     if (unknown) return { program: value, args: words.slice(i + 1), unresolved: true, simple: s }
     const name = base(value)
+    // `command -v NAME` (and `-V`) looks a name up and prints where it is; it runs nothing, so it is
+    // not unwrapped to the name it is given, which may be a variable (`command -v "$t"`).
+    if (name === "command" && /^-[vV]$/.test(words[i + 1]?.text ?? "")) return { program: name, args: words.slice(i + 1), unresolved: false, simple: s }
     if (name === "cd") {
       i += 2
       continue

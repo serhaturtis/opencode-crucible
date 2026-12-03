@@ -280,7 +280,8 @@ reason.
 
 Submit it with \`design_submit_verdict\` (\`verdict_json\`); the plugin persists it
 to \`.crucible/verdicts/round-<NN>.json\`. One verdict per round: a later submit in
-the same round returns \`already\` and is ignored. \`round\` and
+the same round returns \`already\` and is ignored. Record every check before you submit, and
+end your turn once it is accepted: work done after it counts for nothing. \`round\` and
 \`design_revision\` are checked; \`verdict\`, \`summary\` and \`dimensions\` are
 yours to state and are not validated. \`design_record_evidence\` is refused
 before a run is confirmed or after it is terminal. Append a short human summary plus the

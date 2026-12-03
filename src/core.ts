@@ -1747,6 +1747,12 @@ export function renderOpenIssues(state: any) {
   }).map(
     (r: any) => `| ${r.id}${r.subsystem ? ` (${r.subsystem})` : ""} | ${r.severity} | ${r.category} | ${r.accepted_by} | ${cell(r.claim).slice(0, 120)} |`,
   )
+  // A fix made after the last verdict was filed was never reviewed again. An acceptance resting on
+  // minors fixed in the final revision reads, without this, as an acceptance with nothing
+  // outstanding (seen in the first pilot: "residual findings: none" under accepted_with_reservations).
+  const unreviewed = TERMINAL.has(state.phase)
+    ? state.open_findings.filter((f: any) => f.round === state.round && f.status === "resolved" && ["fix", "simplify"].includes(f.disposition))
+    : []
   const escs = allEscalations(state)
   return `# Open Issues
 
@@ -1760,6 +1766,14 @@ Rounds: ${state.round}
 | ID | Severity | Category | Status | Claim |
 | --- | --- | --- | --- | --- |
 ${rows.length ? rows.join("\n") : "| - | - | - | - | none |"}
+
+## Fixed in the final revision, not reviewed again
+
+${
+  unreviewed.length
+    ? `The run ended on the round-${state.round} verdict. These findings were fixed in ${state.design_revision} after it was filed, and no review has checked the fixes:\n\n| ID | Severity | Category | Status | Claim |\n| --- | --- | --- | --- | --- |\n${unreviewed.map(findingRow).join("\n")}`
+    : "none"
+}
 
 ## Accepted risks
 
