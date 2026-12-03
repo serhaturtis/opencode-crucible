@@ -33,7 +33,7 @@ test("the server module default-exports the V2 plugin", () => {
 })
 
 // The fake context: session calls throw on failure, as the V2 context does.
-function makeClient(opts: { promptError?: (args: any) => any; status?: () => any; sessionTitle?: string } = {}) {
+function makeClient(opts: { promptError?: (args: any) => any; status?: () => any; sessionTitle?: string; createdDirectory?: string } = {}) {
   let n = 0
   // Session ids unique across every fake host in the process: the plugin keeps a little state keyed
   // by session id (a compaction timestamp), and ids that repeat between tests leak across runs.
@@ -47,7 +47,7 @@ function makeClient(opts: { promptError?: (args: any) => any; status?: () => any
   const switches: any[] = []
   const session: any = {
     async get(args: any) {
-      return { id: args.sessionID, agent: "build", ...(opts.sessionTitle ? { title: opts.sessionTitle } : {}) }
+      return { id: args.sessionID, agent: "build", ...(opts.sessionTitle ? { title: opts.sessionTitle } : {}), ...(opts.createdDirectory ? { directory: opts.createdDirectory } : {}) }
     },
     async create(args: any) {
       creates.push(args)
@@ -3516,6 +3516,108 @@ test("a shell policy change reaches a session whose turn is in flight at once, a
     await emit({ type: "session.idle", data: { sessionID: architect } })
     expect((await readState(dir, "livepolicy")).dispatch?.child_session_id).toBe(architect)
     expect(permUpdates().length).toBe(1)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("a role's child that never completed a turn gets one fresh session before the run is given up", async () => {
+  // From another machine: a child created from inside a convergence handler had none of the
+  // plugin's tools, and every retry in it failed alike for seven hours while its siblings were fine.
+  const { dir, client, hooks, call, emit } = await harness()
+  try {
+    await readyRun(call, "fresh")
+    await call("design_dispatch", { slug: "fresh" })
+    const a = (await readState(dir, "fresh")).dispatch.child_session_id
+    // A first turn that ends without the tool call is nudged in the same session, as before.
+    await emit({ type: "session.status", data: { sessionID: a, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: a } })
+    let st = await readState(dir, "fresh")
+    expect(st.dispatch.child_session_id).toBe(a)
+    expect(st.stall_count).toBe(1)
+    // The second replaces the session instead of retrying in it.
+    await emit({ type: "session.status", data: { sessionID: a, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: a } })
+    st = await readState(dir, "fresh")
+    const b = st.dispatch.child_session_id
+    expect(b).toBeTruthy()
+    expect(b).not.toBe(a)
+    expect(client.creates.length).toBe(2)
+    expect(st.sessions.architect).toBe(b)
+    expect(st.managed_sessions).not.toContain(a)
+    expect(st.stall_count).toBe(0)
+    expect(st.fresh_session.architect).toContain("two of its turns")
+    // The fresh session gets the same two chances, and only then is the run given up.
+    await emit({ type: "session.status", data: { sessionID: b, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: b } })
+    expect((await readState(dir, "fresh")).phase).toBe("designing")
+    await emit({ type: "session.status", data: { sessionID: b, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: b } })
+    st = await readState(dir, "fresh")
+    expect(st).toMatchObject({ phase: "no_progress", stop_reason: "dispatch_stalled" })
+    expect(client.creates.length).toBe(2)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("a child that has completed a turn is never replaced: two failed turns end the run", async () => {
+  // Such a session's context is the role's memory of the design and of its own earlier turns.
+  const { dir, client, hooks, call, callAs, emit } = await harness()
+  try {
+    await readyRun(call, "proven")
+    await call("design_dispatch", { slug: "proven" })
+    const a = (await readState(dir, "proven")).dispatch.child_session_id
+    await callAs(a)("design_respond", { slug: "proven", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await emit({ type: "session.status", data: { sessionID: a, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: a } })
+    let st = await readState(dir, "proven")
+    expect(st.session_ok.architect).toBe(true)
+    const f = st.dispatch.child_session_id
+    expect(st.dispatch.role).toBe("falsifier")
+    await callAs(f)("design_submit_verdict", { slug: "proven", verdict_json: findingsVerdict(1, ["F-1"]) })
+    await emit({ type: "session.status", data: { sessionID: f, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: f } })
+    st = await readState(dir, "proven")
+    expect(st.session_ok.falsifier).toBe(true)
+    expect(st.dispatch.role).toBe("architect")
+    await callAs(a)("design_respond", { slug: "proven", response_json: JSON.stringify({ round: 1, responses: [{ finding_id: "F-1", disposition: "fix" }] }) })
+    await emit({ type: "session.status", data: { sessionID: a, status: { type: "busy" } } })
+    await emit({ type: "session.idle", data: { sessionID: a } })
+    st = await readState(dir, "proven")
+    expect(st.dispatch.role).toBe("falsifier")
+    expect(st.dispatch.child_session_id).toBe(f)
+    const creates = client.creates.length
+    for (let i = 0; i < 2; i++) {
+      await emit({ type: "session.status", data: { sessionID: f, status: { type: "busy" } } })
+      await emit({ type: "session.idle", data: { sessionID: f } })
+    }
+    st = await readState(dir, "proven")
+    expect(st).toMatchObject({ phase: "no_progress", stop_reason: "dispatch_stalled" })
+    expect(client.creates.length).toBe(creates)
+    expect(st.fresh_session).toBeUndefined()
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}, 30_000)
+
+test("a child session created in another directory is refused: it would have none of the plugin's tools", async () => {
+  // The host loads plugins per directory.
+  const { dir, client, hooks, call } = await harness({}, { createdDirectory: "/elsewhere/entirely" })
+  try {
+    await readyRun(call, "elsewhere")
+    await call("design_dispatch", { slug: "elsewhere" })
+    // One more attempt, then the run ends with the cause as its reason: nothing is prompted.
+    const st = await readState(dir, "elsewhere")
+    expect(st).toMatchObject({ phase: "no_progress", dispatch: null })
+    expect(st.stop_reason).toContain("was created in /elsewhere/entirely")
+    expect(st.stop_reason).toContain("not in " + dir)
+    expect(st.sessions.architect).toBeUndefined()
+    expect(client.creates.length).toBe(2)
+    expect(client.prompts.length).toBe(0)
   } finally {
     await hooks.dispose?.()
     await fs.rm(dir, { recursive: true, force: true })

@@ -1,6 +1,7 @@
 // The loop: dispatch, the watchdog, child sessions, recovery, and the cross-run effects of a change.
 
 import * as fs from "node:fs/promises"
+import * as path from "node:path"
 import { readdirSync } from "node:fs"
 import { beginRound, childSlug, childrenGate, effectiveRequired, flaggedLastTurn, nowIso, withdrawStaleEscalations } from "../core.ts"
 import { applyRootGuards, buildChildren, refreshParent, waitingOn } from "./decomposition"
@@ -306,6 +307,30 @@ async function stoppedByParent(dir: string, state: any): Promise<boolean> {
   return true
 }
 
+// Forget a role's child session, so the role's next dispatch makes a fresh one.
+async function forgetSession(dir: string, state: any, role: string) {
+  const childID = state.sessions?.[role]
+  if (state.sessions) delete state.sessions[role]
+  state.managed_sessions = (state.managed_sessions || []).filter((id: string) => id !== childID)
+  if (state.session_policy) delete state.session_policy[role]
+  await saveState(dir, state)
+}
+
+// A role's child session that has never completed a turn, and has now failed again, is replaced
+// by a fresh one, once. What is wrong with such a session is wrong with the session: on another
+// machine a child created from inside a convergence handler had none of the plugin's tools, and
+// every retry in it failed alike for seven hours, though its sibling sessions were fine. A session
+// that has completed a turn is never replaced (its context is the role's memory), and two fresh
+// sessions failing the same way is the run's answer, not the session's.
+async function restartInFreshSession(dir: string, state: any, role: string, why: string): Promise<boolean> {
+  if (state.session_ok?.[role] === true || state.fresh_session?.[role]) return false
+  state.fresh_session = { ...(state.fresh_session || {}), [role]: why }
+  state.stall_count = 0
+  await forgetSession(dir, state, role)
+  await notify(dir, `Crucible ${state.slug}: the ${role}'s session never completed a turn (${why}); continuing in a fresh session.`, "warning")
+  return true
+}
+
 // One retry per role, then give up with a terminal reason.
 async function retryOrFail(dir: string, state: any, dispatch: any, reason: string) {
   if (await stoppedByParent(dir, state)) return
@@ -331,6 +356,16 @@ async function retryOrFail(dir: string, state: any, dispatch: any, reason: strin
       } catch (error: any) {
         await failRun(dir, state, `${reason}; retry failed: ${error?.message || String(error)}`)
       }
+    }
+    return
+  }
+  if (await restartInFreshSession(dir, state, dispatch.role, reason)) {
+    state.dispatch = null
+    await saveState(dir, state)
+    try {
+      await dispatchRole(dir, state, dispatch.role, 1)
+    } catch (error: any) {
+      await failRun(dir, state, `${reason}; a fresh session failed too: ${error?.message || String(error)}`)
     }
     return
   }
@@ -386,6 +421,27 @@ async function dispatchRole(dir: string, state: any, role: string, retries = 0) 
     })
     childID = created?.id
     if (!childID) throw new Error("Failed to create child session for dispatch.")
+    // It must live where the run lives. The host loads plugins per directory, so a child created
+    // elsewhere has none of this plugin's tools, and every turn in it fails the same way.
+    let elsewhere: string | null = null
+    try {
+      const info = await client.session.get({ sessionID: childID })
+      if (typeof info?.directory === "string" && info.directory) {
+        const here = await fs.realpath(dir).catch(() => path.resolve(dir))
+        const there = path.resolve(info.directory)
+        if (there !== here && there !== path.resolve(dir)) elsewhere = info.directory
+      }
+    } catch {
+      // a host that cannot say where the session lives is not second-guessed
+    }
+    if (elsewhere) {
+      try {
+        await client.session.delete({ sessionID: childID })
+      } catch {
+        // left behind, but forgotten: nothing will prompt it
+      }
+      throw new Error(`The child session was created in ${elsewhere}, not in ${dir}.`)
+    }
     state.sessions[role] = childID
     await bindSession(dir, childID, state.slug)
     state.managed_sessions = state.managed_sessions || []
@@ -601,12 +657,19 @@ export async function onIdle(dir: string, childID: string, created?: number) {
     reap(`CRUCIBLE_SESSION=${childID}`)
     state.dispatch = null
     state.dispatch_error_count = 0
-    if (advanced) state.stall_count = 0
-    else state.stall_count = (state.stall_count || 0) + 1
+    // A turn that advanced the run proves its session: whatever such a session has, it works.
+    if (advanced) {
+      state.stall_count = 0
+      state.session_ok = { ...(state.session_ok || {}), [d.role]: true }
+    } else state.stall_count = (state.stall_count || 0) + 1
     await saveState(dir, state)
 
     if (TERMINAL.has(state.phase) || state.paused) return
     if (!advanced && state.stall_count >= 2) {
+      if (await restartInFreshSession(dir, state, d.role, "two of its turns ended without the role's tool call")) {
+        await advance(dir, slug)
+        return
+      }
       await failRun(dir, state, "dispatch_stalled")
       return
     }
