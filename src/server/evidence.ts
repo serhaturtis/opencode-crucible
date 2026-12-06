@@ -6,7 +6,7 @@ import * as os from "node:os"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { createHash } from "node:crypto"
-import { SHELL_OUTPUT_CAP, shellKey, shellOriginals, shellRuns, withLock } from "./state"
+import { SHELL_OUTPUT_CAP, SHELL_RUNS_KEPT, shellKey, shellOriginals, shellRuns, withLock } from "./state"
 import { evidenceProblem, normalizeSlug } from "../core.ts"
 import { appendCommand, appendRefusal, boundRunsIn, lockForRun, readState, resolveSlug, resolveSlugStrict, unreadableState } from "./store"
 
@@ -179,7 +179,7 @@ export async function captureShellRun(dir: string, event: any): Promise<void> {
   const result = shellResult(event.status === "completed" ? event.result : undefined)
   const runs = shellRuns.get(event.sessionID) || []
   runs.push({ command, output: result.output.slice(0, SHELL_OUTPUT_CAP), exit: result.exit, at: Date.now() })
-  shellRuns.set(event.sessionID, runs.slice(-20))
+  shellRuns.set(event.sessionID, runs.slice(-SHELL_RUNS_KEPT))
   // Note the command for the record: its text, its exit status, and whether that status is the
   // check's own (a trailing echo, a pipe) or its output reported a failure. No output is kept.
   await appendCommand(dir, caller.slug, {

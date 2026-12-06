@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises"
 import type { FileHandle } from "node:fs/promises"
 import { existsSync, statSync } from "node:fs"
 import * as path from "node:path"
-import { REQUIRED_DIMENSIONS, SCHEMA_VERSION, budgetsFor, childSlug, normalizeSlug, nowIso, renderRequirements, withinDir } from "../core.ts"
+import { CONSTRAINTS_FILE, REQUIRED_DIMENSIONS, SCHEMA_VERSION, budgetsFor, childSlug, normalizeSlug, nowIso, renderRequirements, withinDir } from "../core.ts"
 import { designDir, designRoots, registryFile, stateFile } from "../paths.ts"
 import { lockKey, withLock } from "./state"
 
@@ -250,18 +250,20 @@ export async function specSize(dir: string, slug: string) {
 // A file named inside an artifact_ref: `03-architecture.md#x`, `04-decisions.md D-031`, a path.
 const FILE_TOKEN = /[A-Za-z0-9_@.][\w@./-]*\.[A-Za-z0-9]{1,8}\b/g
 
-// Whether a finding's artifact_ref names a file that exists. Deliberately lenient about shape, since
-// agents write `03-architecture.md §2`, several files joined by `;`, or a sibling subsystem's path:
-// the ref passes when any file it names resolves under the run directory, its design root (where
-// sibling subsystems live), or the project. A ref naming nothing that exists is not a citation.
-// The run's constraints document, when it defines constraint ids; else null (nothing to check against).
-export async function constraintsDoc(dir: string, slug: string): Promise<string | null> {
-  try {
-    const text = await fs.readFile(path.join(designDir(dir, slug), "02-constraints-assumptions.md"), "utf8")
-    return /\b[A-Z]{1,8}-\d+\b/.test(text) ? text : null
-  } catch {
-    return null
+// The text a constraint_ref is checked against: the run's constraints document and, for a subsystem,
+// its root's as well (a constraint on the system binds its parts, just as a subsystem's finding may
+// cite the root's requirements). Null when neither is written. What it defines is core's to say.
+export async function constraintsDoc(dir: string, slug: string, parentSlug?: string | null): Promise<string | null> {
+  const texts: string[] = []
+  for (const run of [slug, parentSlug]) {
+    if (!run) continue
+    try {
+      texts.push(await fs.readFile(path.join(designDir(dir, run), CONSTRAINTS_FILE), "utf8"))
+    } catch {
+      // not written: nothing to check against there
+    }
   }
+  return texts.length ? texts.join("\n") : null
 }
 
 // A file that an artifact_ref names, with or without an extension ("Makefile", "Dockerfile").
@@ -274,6 +276,10 @@ function* refCandidates(ref: string): Generator<string> {
   }
 }
 
+// Whether a finding's artifact_ref names a file that exists. Deliberately lenient about shape, since
+// agents write `03-architecture.md §2`, several files joined by `;`, or a sibling subsystem's path:
+// the ref passes when any file it names resolves under the run directory, its design root (where
+// sibling subsystems live), or the project. A ref naming nothing that exists is not a citation.
 export function artifactRefResolves(dir: string, slug: string, ref: string): boolean {
   const runDir = designDir(dir, slug)
   for (const token of refCandidates(ref)) {

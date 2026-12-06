@@ -3,7 +3,7 @@
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { readdirSync } from "node:fs"
-import { beginRound, childSlug, childrenGate, effectiveRequired, flaggedLastTurn, nowIso, withdrawStaleEscalations } from "../core.ts"
+import { beginRound, childSlug, childrenGate, effectiveRequired, flaggedLastTurn, nowIso, requirementsAddedSince, withdrawStaleEscalations } from "../core.ts"
 import { applyRootGuards, buildChildren, refreshParent, waitingOn } from "./decomposition"
 import { execFileAsync } from "./evidence"
 import { runScratch, sessionPermissions } from "./guards"
@@ -54,7 +54,7 @@ function dispatchPrompt(state: any, role: string, first: boolean, opts: { design
   }
   const intro = first
     ? "Before acting, call design_protocol to load the protocol. "
-    : "This continues your existing session for this run; your prior work is in context, so do not re-read the protocol or the full artifacts unless needed. "
+    : "This continues your existing session for this run; your prior work is in context, so do not re-read the protocol or the full artifacts unless needed (if the protocol is no longer in your context, call design_protocol again). "
   const tail =
     role === "architect"
       ? `${intro}Call design_get_context({slug:"${state.slug}", role:"architect"}), then revise the design artifacts in ${opts.designDir} and call design_respond with response_json exactly as your system prompt specifies. Call the tool before ending your turn.`
@@ -80,10 +80,29 @@ function dispatchPrompt(state: any, role: string, first: boolean, opts: { design
     const f = (state.open_findings || []).find((x: any) => x.id === id)
     return f ? `${id} (${String(f.claim || "").slice(0, 100)})` : id
   })
+  // Requirements that joined the ledger after the previous round began: for the Falsifier, ones no
+  // review has held the design to; for the Architect, ones its last revision may predate. The
+  // hand-off lists the whole ledger, where a new row among many is easy to miss.
+  const added = requirementsAddedSince(state, state.round - 1)
+  const them = added.length === 1 ? "it" : "them"
+  const pending = [
+    fixes.length
+      ? `the Architect's round-${state.verify.round} fixes have not been checked: ${fixes.join("; ")}. Check each first and re-raise any that does not hold by its same id, citing evidence recorded this round`
+      : "",
+    added.length
+      ? `no review has yet held the design to ${added.join(", ")}, added to the ledger ${state.round <= 1 ? "after it was confirmed" : `after round ${state.round - 1}'s review began`}. Check the design against ${them} and raise a finding that cites ${them} wherever it falls short`
+      : "",
+  ].filter(Boolean)
   const verify =
-    role === "falsifier" && fixes.length
-      ? ` VERIFICATION PASS: the run is ready to ${state.verify.target === "awaiting_decomposition" ? "split into subsystems" : "be accepted"}, but the Architect's round-${state.verify.round} fixes have not been checked: ${fixes.join("; ")}. Check each first and re-raise any that does not hold by its same id, citing evidence recorded this round; report anything else as usual.`
-      : ""
+    role !== "falsifier"
+      ? added.length
+        ? ` NEW IN THE LEDGER: ${added.join(", ")} (see the hand-off's requirements). This revision must meet ${them}, whether or not a finding cites ${them}.`
+        : ""
+      : state.verify && pending.length
+        ? ` VERIFICATION PASS: the run is ready to ${state.verify.target === "awaiting_decomposition" ? "split into subsystems" : "be accepted"}, but ${pending.join(". Also, ")}. Report anything else as usual.`
+        : added.length
+          ? ` NEW IN THE LEDGER: ${pending.join("")}.`
+          : ""
   const integ =
     state.decompose && (state.subsystems || []).length && role === "falsifier"
       ? " The hand-off's subsystem_loose_ends lists the subsystems' unresolved and accepted findings; check each for a cross-subsystem gap the root must close (raise it with subsystem_ref if a subsystem must change)."

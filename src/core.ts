@@ -855,13 +855,13 @@ export function manifestProblems(manifest: any, systemReqs: string[], allReqs: s
       else slugOwner.set(slug, String(s.name))
     }
     if (s?.name) names.add(s.name)
-    if (!s?.namespace || !/^[A-Z][A-Z0-9]*$/.test(String(s.namespace))) problems.push(`subsystem '${s?.name}' namespace must be an uppercase token`)
+    if (!s?.namespace || !/^[A-Z][A-Z0-9]*$/.test(String(s.namespace))) problems.push(`subsystem '${s?.name}' namespace must be an uppercase token: a capital letter, then capitals or digits (AUTH, DB2)${s?.namespace ? `, not '${s.namespace}'` : ""}`)
     else if (namespaces.has(s.namespace)) problems.push(`duplicate namespace '${s.namespace}'`)
     if (s?.namespace) namespaces.add(s.namespace)
     if (s?.mode != null && !PRESETS.includes(String(s.mode))) problems.push(`subsystem '${s?.name}' has unknown mode '${s.mode}' (${PRESETS.join("|")})`)
     const dims = new Set<string>(REQUIRED_DIMENSIONS)
     for (const d of asArray(s?.domains, `subsystem '${s?.name}' domains`)) {
-      if (!dims.has(String(d))) problems.push(`subsystem '${s?.name}' has unknown domain '${d}'`)
+      if (!dims.has(String(d))) problems.push(`subsystem '${s?.name}' has unknown domain '${d}' (${REQUIRED_DIMENSIONS.join("|")})`)
     }
     const ownIds = new Set<string>()
     for (const r of asArray(s?.requirements, `subsystem '${s?.name}' requirements`)) {
@@ -1177,24 +1177,83 @@ export function citedRequirementIds(state: any, extra: string[] = []): Set<strin
   return ids
 }
 
-// Whether a `constraint_ref` names a constraint the run's document defines. There is nothing to
-// check against when the document has no ids; a reference is then taken as given.
+// The run's constraints document, and how it gives a constraint or assumption an id. These two
+// strings are what the agents are told (the protocol, design_start, design_status, a refusal), so
+// the rule they read is the rule enforced below.
+export const CONSTRAINTS_FILE = "02-constraints-assumptions.md"
+export const CONSTRAINT_FORMAT =
+  "An id is one to eight capital letters, a dash and a number (C-001, A-12, NFR-3). The document defines an id by starting a line with it, " +
+  "as a list item, a heading or a table row, bold or not: `- C-001: no external calls on the request path`, `### A-002 One region`, `| C-003 | … |`."
+
+// An id-shaped token, wherever it stands.
+const CONSTRAINT_ID = /\b[A-Z]{1,8}-\d+\b/g
+// An id that starts a line, after quote, list, heading or table markup and an opening emphasis mark.
+const CONSTRAINT_DEFINITION = /^[ \t>]*(?:[-*+][ \t]+|\d+[.)][ \t]+|#{1,6}[ \t]+|\|[ \t]*)?(?:\*\*|__|`|\[)?([A-Z]{1,8}-\d+)\b/gm
+
+// The ids a constraints document defines, in the order it defines them. An id merely mentioned in a
+// sentence (`UTF-8`, `SHA-256`, a requirement's `R-004`) is not one: read as definitions, such
+// tokens switched the citation check on for a document written in prose, and every paraphrased
+// constraint_ref was then refused.
+export function constraintIds(constraints: string | null | undefined): string[] {
+  const ids = new Set<string>()
+  for (const m of String(constraints ?? "").matchAll(CONSTRAINT_DEFINITION)) ids.add(m[1])
+  return [...ids]
+}
+
+const squeeze = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase()
+
+// Why a `constraint_ref` does not resolve against the run's constraints document, or null. There is
+// nothing to check against when the document defines no ids; a reference is then taken as given.
+// Otherwise every id the reference names must stand in the document (`C-1` is not `C-10`), and a
+// reference that names none must quote it, give or take case and line breaks.
+export function constraintProblem(constraints: string | null | undefined, ref: string): string | null {
+  const defined = constraintIds(constraints)
+  if (!constraints || !defined.length) return null
+  const known = new Set(constraints.match(CONSTRAINT_ID) ?? [])
+  const cited = String(ref ?? "").match(CONSTRAINT_ID)
+  const offer = `It defines ${defined.slice(0, 40).join(", ")}: cite one of those in constraint_ref, or cite a requirement with requirement_ids`
+  if (cited) {
+    const missing = cited.filter((id) => !known.has(id))
+    return missing.length ? `${CONSTRAINTS_FILE} does not define ${missing.map((id) => `'${id}'`).join(", ")}. ${offer}` : null
+  }
+  if (squeeze(constraints).includes(squeeze(String(ref ?? "")))) return null
+  return `it names no constraint id and is not a quote from ${CONSTRAINTS_FILE}. ${offer}`
+}
+
 export function citesConstraint(constraints: string | null | undefined, ref: string): boolean {
-  if (!constraints || !/\b[A-Z]{1,8}-\d+\b/.test(constraints)) return true
-  const defined = new Set(constraints.match(/\b[A-Z]{1,8}-\d+\b/g) ?? [])
-  const ids = String(ref ?? "").match(/\b[A-Z]{1,8}-\d+\b/g)
-  // An id must be a defined one exactly: `C-1` is not `C-10`.
-  if (ids) return ids.every((id) => defined.has(id))
-  return constraints.includes(String(ref ?? "").trim())
+  return constraintProblem(constraints, ref) === null
+}
+
+// What the plugin made of a verdict's findings where that is not what was submitted: evidence
+// downgraded to a hypothesis, a finding rejected as noise, one that is only advisory on this run.
+// The Falsifier is told with the acceptance. The reason was already computed and stored with the
+// verdict, where the agent that could learn from it never read it.
+export function verdictNotes(state: any, verdict: any): Array<{ id: string; status: string; note: string }> {
+  const notes: Array<{ id: string; status: string; note: string }> = []
+  for (const f of verdict?.findings || []) {
+    const status = (state?.open_findings || []).find((x: any) => x.id === f?.id)?.status
+    let note: string | null = null
+    if (status === "rejected_noise") {
+      note = isCited(f)
+        ? "rejected as noise: it has no artifact_ref naming the design file it bears on"
+        : "rejected as noise: it cites no requirement (requirement_ids) and no constraint (constraint_ref)"
+    } else if (status === "advisory") {
+      note = `advisory: category '${f.category}' is outside this run's domains (${(state.domains || []).join(", ")}), so it is visible but does not gate`
+    } else if (typeof f?.evidence?.note === "string" && f.evidence.note.startsWith("downgraded:")) {
+      note = `${f.evidence.note}. It stands as a hypothesis and does not gate; to make it binding, re-raise it next round under the same id with a check you recorded in that round (design_record_evidence) as evidence.artifact_id`
+    }
+    if (note) notes.push({ id: String(f.id), status: status || "unknown", note })
+  }
+  return notes
 }
 
 // Structural checks on a submitted verdict (returned so the Falsifier can fix all at once).
-// `artifactExists` and `constraintExists` (from the plugin, which alone sees the filesystem) check a
-// finding's citations.
+// `artifactExists` and `constraints` (the text of the constraints document) come from the plugin,
+// which alone sees the filesystem; they check a finding's citations.
 export function verdictProblems(
   state: any,
   verdict: any,
-  opts: { artifactExists?: (ref: string) => boolean; constraintExists?: (ref: string) => boolean; requirementIds?: string[] } = {},
+  opts: { artifactExists?: (ref: string) => boolean; constraints?: string | null; requirementIds?: string[] } = {},
 ): string[] {
   if (!verdict || typeof verdict !== "object" || Array.isArray(verdict)) return ["verdict must be a JSON object"]
   if (!Array.isArray(verdict.findings)) return ["verdict.findings must be an array"]
@@ -1206,6 +1265,19 @@ export function verdictProblems(
     problems.push(`verdict.design_revision '${verdict.design_revision}' does not match the revision under review '${state.design_revision}'`)
   }
   if (verdict.coverage?.examined != null && !Array.isArray(verdict.coverage.examined)) problems.push("verdict.coverage.examined must be an array")
+  // A name that is not a dimension counts for nothing, and coverage gates convergence. It is said
+  // now, while the verdict can still be corrected: a round has one verdict, and a misnamed dimension
+  // (`reliability` for `failure`) used to cost that round its coverage without a word.
+  else {
+    for (const raw of verdict.coverage?.examined || []) {
+      const name = String(raw)
+      if (REQUIRED_DIMENSIONS.includes(name)) continue
+      const owner = Object.keys(DIMENSION_CATEGORIES).find((d) => DIMENSION_CATEGORIES[d].includes(name))
+      problems.push(
+        `verdict.coverage.examined names '${name}', which is not a coverage dimension (${REQUIRED_DIMENSIONS.join("|")})${owner ? `: '${name}' is a finding category, and the dimension that covers it is '${owner}'` : ""}`,
+      )
+    }
+  }
   const resolvedIn = new Map<string, number>()
   for (const h of state?.history || []) for (const id of h.resolved_ids || []) if (!resolvedIn.has(id)) resolvedIn.set(id, h.round)
   // A user ruling not yet scored into history still marks its finding resolved.
@@ -1261,8 +1333,9 @@ export function verdictProblems(
       }
     }
     if (f.constraint_ref != null && typeof f.constraint_ref !== "string") problems.push(`${label} constraint_ref must be a string`)
-    else if (typeof f.constraint_ref === "string" && f.constraint_ref.trim() && opts.constraintExists && !opts.constraintExists(f.constraint_ref)) {
-      problems.push(`${label} cites constraint '${f.constraint_ref}', which the run's constraints document (02-constraints-assumptions.md) does not define`)
+    else if (typeof f.constraint_ref === "string" && f.constraint_ref.trim()) {
+      const why = constraintProblem(opts.constraints, f.constraint_ref)
+      if (why) problems.push(`${label} cites constraint '${f.constraint_ref}': ${why}`)
     }
     // A finding that sends its fix into a subsystem must name one this run declares.
     if (f.subsystem_ref != null && !(state.subsystems || []).some((s: any) => subsystemMatches(s, f.subsystem_ref))) {
@@ -1297,6 +1370,17 @@ export function responseProblems(state: any, response: any, initial: boolean, op
   const problems: string[] = []
   if (response.responses != null && !Array.isArray(response.responses)) problems.push("response.responses must be an array")
   if (response.decisions != null && !Array.isArray(response.decisions)) problems.push("response.decisions must be an array")
+  // A decision the ledger would skip (no text) or half-record (a supersedes that names nothing) is
+  // refused: either used to go by without a word, and the Architect took it as recorded.
+  const decisionIds = new Set<string>([...(state.decisions || []).map((d: any) => String(d.id)), ...listOf(response.decisions).map((d: any) => String(d?.id ?? "")).filter(Boolean)])
+  listOf(response.decisions).forEach((d: any, i: number) => {
+    const label = d?.id ? `decision '${d.id}'` : `decisions[${i}]`
+    if (!d || typeof d !== "object" || Array.isArray(d) || !String(d.decision ?? "").trim()) {
+      problems.push(`${label} has no decision text: every entry needs "decision" (to amend a recorded one, give its id and its text again)`)
+    } else if (d.supersedes != null && d.supersedes !== d.id && !decisionIds.has(String(d.supersedes))) {
+      problems.push(`${label} supersedes '${d.supersedes}', which names no recorded decision (${[...decisionIds].join(", ") || "none recorded yet"})`)
+    }
+  })
   const expected = initial ? 0 : state.round
   if (response.round != null && Number(response.round) !== expected) {
     problems.push(`response.round ${response.round} does not match ${initial ? "the initial design (0)" : `the current round ${state.round}`}`)
@@ -1677,11 +1761,25 @@ export function unverifiedFixes(state: any) {
   )
 }
 
-// An acceptance resting on unverified fixes waits for one Falsifier pass over them.
+// Requirements that joined a confirmed ledger in `round` or later. A requirement carries the round
+// it was added in (the one in flight, or the last one scored when it arrives between two).
+export function requirementsAddedSince(state: any, round: number): string[] {
+  return (state.requirements?.items || []).filter((r: any) => r.added && Number(r.added.round) >= round).map((r: any) => r.id)
+}
+
+// Requirements no review has held the design to: added after the current round began, so its
+// Falsifier started without them. The first round that begins afterwards reviews them.
+export function unreviewedRequirements(state: any): string[] {
+  return requirementsAddedSince(state, state.round)
+}
+
+// An acceptance waits for one more Falsifier pass when it would rest on fixes nobody has attacked,
+// or on a ledger that grew after the round began: the design would be accepted against a
+// requirement it was never reviewed for.
 export function gateAcceptance(state: any, phase: string) {
   state.verify = null
   const ids = unverifiedFixes(state).map((f: any) => f.id)
-  if (!isAcceptedTerminal(phase) || ids.length === 0) return phase
+  if (!isAcceptedTerminal(phase) || (ids.length === 0 && unreviewedRequirements(state).length === 0)) return phase
   state.verify = { target: phase, ids, round: state.round }
   return "designing"
 }
@@ -1690,10 +1788,16 @@ export function gateAcceptance(state: any, phase: string) {
 // It stands only on a clean board: the verification round is narrower than a full one (it re-checks
 // fixes, it does not survey), so it can slide the examined window off the only round that looked at
 // some dimension. An acceptance with a coverage gap would contradict decidePhase on the same state.
+// A requirement added during the verification round itself asks for one more, for the same reason
+// the first was run.
 export function settleVerification(state: any) {
   const target = state.verify?.target
   state.verify = null
-  if (boardClean(state)) return target
+  if (boardClean(state)) {
+    if (unreviewedRequirements(state).length === 0) return target
+    state.verify = { target, ids: [], round: state.round }
+    return "designing"
+  }
   return state.round - integrationBase(state) > state.budgets.max_rounds ? "budget_stopped" : "responding"
 }
 
@@ -1792,7 +1896,7 @@ ${(state.coverage?.gaps || []).length ? state.coverage.gaps.join(", ") : "none"}
 }
 
 export function renderRequirements(state: any) {
-  const rows = state.requirements.items.map((r: any) => `| ${r.id} | ${r.priority} | ${cell(r.text)}${r.amended?.length ? ` (amended v${r.amended.at(-1).version})` : ""} | ${cell(r.acceptance)} |`)
+  const rows = state.requirements.items.map((r: any) => `| ${r.id} | ${r.priority} | ${cell(r.text)}${r.added ? ` (added v${r.added.version}, round ${r.added.round})` : ""}${r.amended?.length ? ` (amended v${r.amended.at(-1).version})` : ""} | ${cell(r.acceptance)} |`)
   return `# Requirements (version ${state.requirements.version}, ${state.requirements.frozen ? "frozen" : "draft"})
 
 | ID | Priority | Requirement | Acceptance criteria |
@@ -1893,7 +1997,11 @@ export function decisionsFor(state: any) {
   ]
 }
 
-export function handoff(state: any, role: string, extras: { designDir?: string; shellPolicy?: string; looseEnds?: any[]; scratchDir?: string } = {}) {
+export function handoff(
+  state: any,
+  role: string,
+  extras: { designDir?: string; shellPolicy?: string; looseEnds?: any[]; scratchDir?: string; constraintIds?: string[]; specLines?: number } = {},
+) {
   return {
     run_id: state.run_id,
     slug: state.slug,
@@ -1904,6 +2012,15 @@ export function handoff(state: any, role: string, extras: { designDir?: string; 
     design_dir: extras.designDir || `docs/design/${state.slug}`,
     scratch_dir: extras.scratchDir || null,
     requirements: state.requirements,
+    // The ids a finding's constraint_ref may name: what the constraints document defines right now.
+    // Without the list an agent could only guess what the plugin would recognize there.
+    constraints: {
+      file: CONSTRAINTS_FILE,
+      ids: extras.constraintIds || [],
+      rule: extras.constraintIds?.length
+        ? "every id a constraint_ref names must stand in the file, which defines these; a reference without an id must quote the file"
+        : "the file defines no ids, so a constraint_ref is taken as given (the protocol says how ids are defined)",
+    },
     // The Falsifier stays independent: it never sees the Architect's rationale.
     decisions: role === "falsifier" ? [] : decisionsFor(state),
     superseded_decisions: role === "falsifier" ? [] : (state.decisions || []).filter((d: any) => d.status === "superseded").map((d: any) => d.id),
@@ -1920,6 +2037,9 @@ export function handoff(state: any, role: string, extras: { designDir?: string; 
     next_finding_id: nextFindingId(state),
     coverage: state.coverage,
     budgets: state.budgets,
+    // The design's size against its budget (what the budget counts is in the protocol): as it is on
+    // disk when the plugin supplies that, else as of the last revision.
+    spec: { lines: extras.specLines ?? (state.spec_lines || 0), budget: state.budgets?.max_spec_lines ?? null },
     integration_base_round: state.integration_base_round ?? null,
     rubric: { version: 1, thresholds: { majors: state.budgets.majors_threshold, k: state.budgets.k } },
     escalations: allEscalations(state),

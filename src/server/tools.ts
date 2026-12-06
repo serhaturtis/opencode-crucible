@@ -3,7 +3,7 @@
 import * as fs from "node:fs/promises"
 import * as path from "node:path"
 import { z } from "zod"
-import { REQUIRED_DIMENSIONS, acknowledgeEscalation, addEscalation, adjudicationWhy, applyValidation, assertPhase, awaitsUser, beginRound, boardClean, budgetsFor, childSlug, citesConstraint, commandTraceSummary, digest, downgradeUnbackedEvidence, evidenceProblem, handoff, interfaceGaps, isFindingEscalation, newState, nextId, nextRevision, normalizeSlug, nowIso, pipesACheck, presetBudgets, recentlyExamined, recordRound, recoverExit, refreshCoverage, refusalSummary, removeEscalation, reopenStatus, rescore, resetProgressCounters, responseProblems, settleVerification, slugify, summarize, traceabilityGaps, unverifiedFixes, upsertDecisions, verdictProblems, withdrawStaleEscalations } from "../core.ts"
+import { CONSTRAINTS_FILE, CONSTRAINT_FORMAT, REQUIRED_DIMENSIONS, acknowledgeEscalation, addEscalation, adjudicationWhy, applyValidation, assertPhase, awaitsUser, beginRound, boardClean, budgetsFor, childSlug, commandTraceSummary, constraintIds, digest, downgradeUnbackedEvidence, evidenceProblem, handoff, interfaceGaps, isFindingEscalation, newState, nextId, nextRevision, normalizeSlug, nowIso, pipesACheck, presetBudgets, recentlyExamined, recordRound, recoverExit, refreshCoverage, refusalSummary, removeEscalation, reopenStatus, rescore, resetProgressCounters, responseProblems, settleVerification, slugify, summarize, traceabilityGaps, unreviewedRequirements, unverifiedFixes, upsertDecisions, verdictNotes, verdictProblems, withdrawStaleEscalations } from "../core.ts"
 import { buildChildren, holdForDecomposition, ingestDecomposition, mergeRootTraceability, propagateBlocks, readDecompositionManifest, refreshDecomposition, rootLooseEnds, validateDecomposition, waitingOn } from "./decomposition"
 import { assertCaller, callerRun, environmentInfo, gitState, lockedState, scriptInfo } from "./evidence"
 import { runScratch } from "./guards"
@@ -12,7 +12,7 @@ import { PROTOCOL } from "../protocol"
 import { finalizeTerminal, notifyEscalations, pendingEscalations, statusOf, toastProgress, writeOpenIssues } from "./reporting"
 import { abortSessions, advance, afterRunChange, isInheritModel, parseModelRef, pumpChildren, syncSessionPolicies } from "./scheduler"
 import { GATE_SEVERITIES, TERMINAL, isAcceptedTerminal, isSettled } from "../shared.ts"
-import { effectiveShellPolicy, effectiveWatchdogMs, lockKey, shellRuns, watchdogs, withLock } from "./state"
+import { SHELL_RUNS_KEPT, effectiveShellPolicy, effectiveWatchdogMs, lockKey, shellRuns, watchdogs, withLock } from "./state"
 import { artifactRefResolves, bindSession, boundRunsIn, constraintsDoc, lookupSlugs, readCommands, readRefusals, readState, requireState, resolveSlug, saveState, specSize, stateDamage, worktreeSlugs, writeJsonAtomic, writeRequirements } from "./store"
 
 // Tool definitions stay plain `{ description, args, execute }`; the V2 setup registers them
@@ -43,7 +43,7 @@ const CONFIG_ARGS = {
   strict: z.boolean().optional().describe("Disallow accepted_with_reservations (converged only)."),
   decompose: z.boolean().optional().describe("Make this a root run that decomposes into subsystems."),
   decomposition: z.enum(["auto", "confirm"]).optional().describe("When the Architect writes decomposition.json: confirm (ask the user) or auto (ingest without asking)."),
-  domains: z.array(z.string()).optional().describe("Restrict coverage/gating to these dimensions."),
+  domains: z.array(z.string()).optional().describe(`Restrict coverage/gating to these dimensions (${REQUIRED_DIMENSIONS.join("|")}); any other name is ignored, with a warning.`),
 }
 
 // Validate then apply the configuration arguments; nothing is applied when there are problems.
@@ -79,7 +79,7 @@ function applyConfig(state: any, args: any) {
     const valid = new Set(REQUIRED_DIMENSIONS)
     const dropped = args.domains.filter((d: string) => !valid.has(d))
     state.domains = args.domains.filter((d: string) => valid.has(d))
-    if (dropped.length) warnings.push(`unknown domains ignored: ${dropped.join(", ")}${state.domains.length ? "" : " (coverage spans all dimensions)"}`)
+    if (dropped.length) warnings.push(`unknown domains ignored: ${dropped.join(", ")} (the dimensions are ${REQUIRED_DIMENSIONS.join("|")})${state.domains.length ? "" : "; coverage spans all dimensions"}`)
     // Coverage gaps are measured against the (new) domains.
     refreshCoverage(state)
   }
@@ -122,6 +122,15 @@ function configOf(state: any, dir: string) {
     shellPolicy: effectiveShellPolicy(state, dir),
     strict: state.allowAccepted === false,
   }
+}
+
+// What the run's constraints document defines right now, as design_start and design_status report
+// it: where the file is, the ids the plugin recognizes in it, and how to write one while there are
+// none. Someone who has just written the file reads here what the plugin made of it, instead of
+// reading the plugin.
+async function constraintsOf(dir: string, state: any) {
+  const ids = constraintIds(await constraintsDoc(dir, state.slug, state.parent_slug))
+  return { file: `${relDesignDir(dir, state.slug)}/${CONSTRAINTS_FILE}`, ids, ...(ids.length ? {} : { format: CONSTRAINT_FORMAT }) }
 }
 
 const REFEREE_ONLY: string[] = []
@@ -175,7 +184,20 @@ const DESIGN_START = tool({
       const warning = active.length
         ? `Other active runs in this session: ${active.join(", ")}. Pass an explicit slug to address them.`
         : undefined
-      return JSON.stringify({ ok: true, warning, warnings: warnings.length ? warnings : undefined, config: configOf(state, ctx.directory), status: statusOf(state) }, null, 2)
+      return JSON.stringify(
+        {
+          ok: true,
+          warning,
+          warnings: warnings.length ? warnings : undefined,
+          design_dir: relDesignDir(ctx.directory, slug),
+          // Optional, and the Referee's to write before the ledger is confirmed.
+          constraints: await constraintsOf(ctx.directory, state),
+          config: configOf(state, ctx.directory),
+          status: statusOf(state),
+        },
+        null,
+        2,
+      )
     })
   },
 })
@@ -211,7 +233,8 @@ const DESIGN_CONFIG = tool({
 })
 
 const DESIGN_ADD_REQUIREMENT = tool({
-  description: "Add a requirement to the run's requirement ledger. After confirmation this is an amendment: the ledger version is bumped and it stays frozen.",
+  description:
+    "Add a requirement to the run's requirement ledger, in any phase of a live run. After confirmation the ledger version is bumped and it stays frozen; a requirement that arrives while a round is in flight is given to each agent at its next turn, and holds an acceptance until a Falsifier round that began after it has passed (the result's `note` says so). Without `id`, ids are assigned in the order the calls arrive: to add several in a chosen order, call one after another (not in parallel) or pass `id`. The ledger is kept in id order.",
   args: {
     slug: z.string().optional(),
     text: z.string().describe("Requirement statement."),
@@ -226,7 +249,16 @@ const DESIGN_ADD_REQUIREMENT = tool({
       args.slug,
       ctx.sessionID,
       async (_slug, state) => {
-        assertPhase(state, ["eliciting", "awaiting_confirmation", "designing", "awaiting_decomposition"])
+        // Legal in any live phase, as an amendment is: the user asks for a requirement when they think
+        // of it, and a round is nearly always in flight. What keeps the gate honest is not the phase
+        // but the hold below: a requirement that arrives after a round began is marked with it.
+        if (TERMINAL.has(state.phase)) {
+          return JSON.stringify(
+            { ok: false, error: `A requirement can be added in any phase of a live run, and this run is terminal (${state.phase}). design_resume reopens it; add the requirement then.` },
+            null,
+            2,
+          )
+        }
         const prefix = state.namespace ? `${state.namespace}-R-` : "R-"
         const id = args.id ? String(args.id).trim() : nextId(state, prefix, state.requirements.items)
         if (state.namespace && !id.startsWith(prefix)) return JSON.stringify({ ok: false, error: `Requirement id '${id}' must start with '${prefix}'.` }, null, 2)
@@ -244,15 +276,27 @@ const DESIGN_ADD_REQUIREMENT = tool({
         // Amending a confirmed ledger bumps its version and keeps it frozen.
         if (state.requirements.frozen) state.requirements.version += 1
         const item: any = { id, text: args.text, priority: args.priority, acceptance: args.acceptance || "", status: "open" }
+        // Joining a confirmed ledger, it carries the round it arrived in: no acceptance stands until a
+        // Falsifier round that began after it has passed over the design.
+        const late = state.requirements.frozen === true
+        if (late) item.added = { round: state.round, version: state.requirements.version, at: nowIso() }
         if (systemReqs.length) item.system_reqs = systemReqs
         else if (state.namespace) item.traced = false
         state.requirements.items.push(item)
+        // Kept in id order: calls made in parallel with explicit ids arrive in any order.
+        state.requirements.items.sort((a: any, b: any) => String(a.id).localeCompare(String(b.id), "en", { numeric: true }))
         await writeRequirements(ctx.directory, state)
         if (state.parent_slug && systemReqs.length) await mergeRootTraceability(ctx.directory, state, item)
         await saveState(ctx.directory, state)
         // The root's traceability guard reads the subsystem's ledger.
         await afterRunChange(ctx.directory, state)
-        return JSON.stringify({ ok: true, id, status: statusOf(state) }, null, 2)
+        // What the Referee can tell the user: who has the requirement, and what waits for it.
+        const note = !late
+          ? undefined
+          : state.round === 0
+            ? `${id} joined the confirmed ledger before the first round. The Architect is told of it at its next turn (a first design already being written may not cover it), and the Falsifier reviews the design against it from round 1.`
+            : `${id} joined the ledger in round ${state.round} (${state.phase}), after that round's review began. The Architect and the Falsifier are each told of it at their next turn, and the design cannot be accepted until a Falsifier round that began after it has passed.`
+        return JSON.stringify({ ok: true, id, ...(note ? { note } : {}), status: statusOf(state) }, null, 2)
       },
       { tool: "design_add_requirement", roles: REFEREE_ONLY },
     )
@@ -345,7 +389,12 @@ const DESIGN_RECORD_EVIDENCE = tool({
     slug: z.string().optional(),
     class: z.enum(["executable", "authoritative", "model_checked", "structured_argument"]).describe("Evidence class."),
     output: z.string().optional().describe("The observed output, citation text, or the reasoning. For a dispatched agent's executable/model_checked evidence the plugin records the captured bash output instead."),
-    command: z.string().optional().describe("The command run, for executable/model_checked evidence."),
+    command: z
+      .string()
+      .optional()
+      .describe(
+        `The command run, for executable/model_checked evidence. For a dispatched agent it must be, character for character, a command it ran with the shell tool this turn (among its last ${SHELL_RUNS_KEPT}); omit it to record the command run last.`,
+      ),
     exit_code: z.number().int().optional(),
     artifact_ref: z.string().optional().describe("Artifact section this evidence bears on."),
   },
@@ -366,7 +415,15 @@ const DESIGN_RECORD_EVIDENCE = tool({
           const run = [...runs].reverse().find((r) => !want || r.command === want)
           if (!run) {
             const recent = runs.slice(-5).map((r) => `- ${r.command}`).join("\n")
-            return JSON.stringify({ ok: false, error: `executable/model_checked evidence must come from a command run with the shell tool in this turn. Run it, then record it with the same command.${recent ? `\nCommands run this turn:\n${recent}` : ""}` }, null, 2)
+            const window = runs.length >= SHELL_RUNS_KEPT ? ` Only a turn's last ${SHELL_RUNS_KEPT} commands are kept, so record a check right after running it.` : ""
+            return JSON.stringify(
+              {
+                ok: false,
+                error: `executable/model_checked evidence must come from a command run with the shell tool in this turn. Run it, then record it with exactly the same command line (or omit command to record the one run last).${window}${recent ? `\nCommands run this turn (most recent last):\n${recent}` : ""}`,
+              },
+              null,
+              2,
+            )
           }
           command = run.command
           output = run.output
@@ -471,6 +528,11 @@ const DESIGN_RECORD_DECISION = tool({
       ctx.sessionID,
       async (_slug, state) => {
         if (TERMINAL.has(state.phase) || state.phase === "eliciting" || state.phase === "awaiting_confirmation") return JSON.stringify({ ok: false, error: "No active round to record a decision for." }, null, 2)
+        // A supersedes naming no decision used to be recorded and to supersede nothing, without a word.
+        if (args.supersedes && args.supersedes !== args.id && !state.decisions.some((d: any) => d.id === args.supersedes)) {
+          const known = state.decisions.map((d: any) => d.id).join(", ")
+          return JSON.stringify({ ok: false, error: `supersedes '${args.supersedes}' names no recorded decision (${known || "none recorded yet"}).` }, null, 2)
+        }
         const item: any = { decision: args.decision, rationale: args.rationale, alternatives: args.alternatives, id: args.id, supersedes: args.supersedes }
         upsertDecisions(state, [item])
         await notifyEscalations(ctx.directory, state)
@@ -483,7 +545,8 @@ const DESIGN_RECORD_DECISION = tool({
 })
 
 const DESIGN_SUBMIT_VERDICT = tool({
-  description: "Falsifier: submit the round verdict as a JSON string. Stores the verdict and the coverage matrix.",
+  description:
+    "Falsifier: submit the round verdict as a JSON string. Stores the verdict and the coverage matrix. A verdict with a citation that does not resolve, an unknown value or a wrong round is refused, each problem naming what is accepted; an accepted one returns `notes` for every finding the plugin downgraded, rejected as noise or made advisory, with the reason.",
   args: { slug: z.string().optional(), verdict_json: z.string().describe("JSON verdict object as a string.") },
   async execute(args, ctx) {
     return lockedState(
@@ -505,10 +568,9 @@ const DESIGN_SUBMIT_VERDICT = tool({
         // Citations must be real: requirement ids from this run's ledger (or its parent's, for a
         // subsystem), and an artifact_ref naming a file that exists.
         const parent = state.parent_slug ? await readState(ctx.directory, state.parent_slug) : null
-        const constraints = await constraintsDoc(ctx.directory, slug)
         const problems = verdictProblems(state, verdict, {
           artifactExists: (ref) => artifactRefResolves(ctx.directory, slug, ref),
-          constraintExists: (ref) => citesConstraint(constraints, ref),
+          constraints: await constraintsDoc(ctx.directory, slug, state.parent_slug),
           requirementIds: (parent?.requirements?.items || []).map((r: any) => r.id),
         })
         if (problems.length) return JSON.stringify({ ok: false, error: problems[0], problems }, null, 2)
@@ -535,8 +597,9 @@ const DESIGN_SUBMIT_VERDICT = tool({
         state.phase = "responding"
         // A verification pass settles the pending acceptance without another Architect turn.
         if (state.verify) {
+          const fixes = (state.verify.ids || []).length > 0
           state.phase = settleVerification(state)
-          if (state.phase === "budget_stopped") state.stop_reason = "fix_not_verified"
+          if (state.phase === "budget_stopped") state.stop_reason = fixes ? "fix_not_verified" : "late_requirement_open"
         }
         // A clean verification of a decompose root's own design opens its decomposition hold.
         const ingested = state.phase === "awaiting_decomposition" && (await holdForDecomposition(ctx.directory, slug, state))
@@ -547,7 +610,8 @@ const DESIGN_SUBMIT_VERDICT = tool({
         await saveState(ctx.directory, state)
         if (ingested) await pumpChildren(ctx.directory, slug)
         if (TERMINAL.has(state.phase)) await afterRunChange(ctx.directory, state)
-        return JSON.stringify({ ok: true, round, findings: state.open_findings.length, coverage_gaps: state.coverage.gaps, status: statusOf(state) }, null, 2)
+        const notes = verdictNotes(state, verdict)
+        return JSON.stringify({ ok: true, round, findings: state.open_findings.length, ...(notes.length ? { notes } : {}), coverage_gaps: state.coverage.gaps, status: statusOf(state) }, null, 2)
       },
       { tool: "design_submit_verdict", roles: ["falsifier"] },
     )
@@ -610,9 +674,10 @@ const DESIGN_RESPOND = tool({
           const withinBudget = !state.budgets.max_spec_lines || (state.spec_lines || 0) <= state.budgets.max_spec_lines
           const gateClean = boardClean(state) && withinBudget
           if (gateClean && !isAcceptedTerminal(state.phase)) {
-            // Subsystems are designed on top of this: fixes the Falsifier has not seen get one pass first.
+            // Subsystems are designed on top of this: fixes the Falsifier has not seen, and requirements
+            // added after the round began, get one pass first.
             const fixes = unverifiedFixes(state).map((f: any) => f.id)
-            if (fixes.length) state.verify = { target: "awaiting_decomposition", ids: fixes, round: state.round }
+            if (fixes.length || unreviewedRequirements(state).length) state.verify = { target: "awaiting_decomposition", ids: fixes, round: state.round }
             else ingested = await holdForDecomposition(ctx.directory, slug, state)
           }
         }
@@ -871,6 +936,7 @@ const DESIGN_STATUS = tool({
       {
         ...summarize(state),
         design_dir: relDesignDir(ctx.directory, slug),
+        constraints: await constraintsOf(ctx.directory, state),
         parent_slug: state.parent_slug || null,
         domains: state.domains || [],
         subsystems: (state.subsystems || []).map((s: any) => s.slug || s.name),
@@ -951,7 +1017,17 @@ const DESIGN_GET_CONTEXT = tool({
     else if (state.sessions?.falsifier === ctx.sessionID) role = "falsifier"
     // Loose ends are the Falsifier's to check for cross-subsystem gaps; only its prompt reads them.
     const loose = state.decompose && !state.parent_slug && state.subsystems.length && role === "falsifier" ? await rootLooseEnds(ctx.directory, state) : undefined
-    return serializeHandoff(handoff(state, role, { designDir: relDesignDir(ctx.directory, slug), shellPolicy: effectiveShellPolicy(state, ctx.directory), looseEnds: loose, scratchDir: runScratch(slug) }))
+    return serializeHandoff(
+      handoff(state, role, {
+        designDir: relDesignDir(ctx.directory, slug),
+        shellPolicy: effectiveShellPolicy(state, ctx.directory),
+        looseEnds: loose,
+        scratchDir: runScratch(slug),
+        constraintIds: constraintIds(await constraintsDoc(ctx.directory, slug, state.parent_slug)),
+        // As the design is on disk now: the Architect edits it during the turn that reads this.
+        specLines: await specSize(ctx.directory, slug),
+      }),
+    )
   },
 })
 

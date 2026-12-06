@@ -19,7 +19,7 @@ it refuses, holds or downgrades, and what goes wrong without it:
 
 | Rule | Refuses, holds or downgrades | Because |
 | --- | --- | --- |
-| Citations resolve | A finding citing a requirement id outside the ledger, a constraint the constraints document does not define, a subsystem the run does not have, or a file that does not exist | A fabricated citation reads as a real gap, and the loop chases a problem nobody asked for |
+| Citations resolve | A finding citing a requirement id outside the ledger, a constraint the constraints document does not define, a subsystem the run does not have, or a file that does not exist. The refusal lists what can be cited | A fabricated citation reads as a real gap, and the loop chases a problem nobody asked for |
 | Round and revision match | A verdict for another round; a response for another revision, or for a finding not on the board | A late message from a replaced turn would be scored as this round's |
 | Evidence is captured, not described | For a dispatched agent, executable or model-checked evidence whose command did not run with the shell tool that turn: the plugin records what the shell printed and its exit code, with the git revision, script digest and environment, never what the agent types. Such a claim cannot cite an authoritative record either, since that class is typed in | An agent can describe any result. Only a command the plugin saw run is one |
 | The exit status is the command's own | `cmd \|\| true`, a trailing `; echo done`, a command on the next line, a check piped into another command or run inside a command substitution or a shell script, a status print that follows a semicolon or `\|\|`, or exit 0 over a failure message: kept, marked suspect, unable to back a binding finding. `cmd; echo "exit=$?"` is recovered instead: the printed status is read back | These make a failing check look like a passing one; the trailer is the one habit that hides nothing |
@@ -29,6 +29,7 @@ it refuses, holds or downgrades, and what goes wrong without it:
 | A held question stays | Re-raising a finding that awaits the user's ruling with something weaker than what it holds | A weaker re-raise would drop the user's question and the gate with it |
 | Some questions are the user's | A finding the Falsifier marks `needs_adjudication` (a contradiction between two musts, say) through the Architect's answer; `accept_risk` or `wont_fix` on a verified blocker or major becomes the user's question too | The Architect cannot settle a conflict between requirements, nor accept a verified defect on its own |
 | Fixes are attacked | An acceptance resting on fixes made in the same round waits for one more Falsifier pass | A fix nobody has attacked is a claim, not a result |
+| A late requirement is attacked | A requirement can be added while the loop runs. An acceptance in the round it arrived in waits for one Falsifier pass that began after it, and each agent's next dispatch names it | The design would be accepted against a requirement nobody reviewed it for |
 | Convergence is earned | `converged` needs zero binding blockers, majors within `majors_threshold`, no new blocker or major for `k` rounds, a complete coverage matrix and a design within `max_spec_lines`. The pass that verifies last-minute fixes is held to the coverage matrix too | Otherwise a design converges by being under-attacked: dimensions left unexamined, or a critic gone quiet |
 | An honest alternative | Nothing gating, but exactly one new validated finding a round for `k` rounds, or a clean board at the round budget: `accepted_with_reservations`, never `converged`, and never under `strict` | It is the true name for a design that survives while it is still being improved |
 | A stall is named | Gating findings open and their count not shrinking for `m` rounds: `no_progress`. The round budget: `budget_stopped`. The line budget: a notice, not a refusal | A loop that cannot end, or ends without saying why, is not a verdict |
@@ -37,6 +38,7 @@ it refuses, holds or downgrades, and what goes wrong without it:
 | An interrupt sticks | Interrupting a child session pauses the run (`user_interrupt`), and resume continues that same session. The host's own inactivity timeout retries once, then ends the run as `no_progress` | An interrupt that re-dispatched the agent at once was observed |
 | A prompt pauses the clock | A child waiting for your permission is not watched for inactivity, from the moment the prompt arrives | The wait was recorded after a disk read that could outlast a short window, and the turn you were being asked about was aborted |
 | Refusals are recorded | Every refused call, the plugin's own guard denials included, becomes a line with its reason in the run's `.crucible/refusals.jsonl` | A guard that refuses silently looks like a model that ignores you |
+| Rules are stated where they bite | A refusal names what is accepted; the hand-off and `design_status` list what the plugin recognizes (the ledger's ids, the constraint ids, the coverage dimensions); an accepted verdict says which findings were downgraded or rejected, and why. The protocol names no file of the plugin | An agent that cannot tell how a rule is applied goes and reads the plugin's source, as a Referee did to learn how a constraint id is recognized |
 
 ## Install
 
@@ -73,6 +75,16 @@ child sessions and reports. Other forms:
 /crucible decide F-003 resolved | accepted_risk | reopen
 /crucible config            a run's settings
 ```
+
+Hard constraints and assumptions that are not requirements go in the run's
+`02-constraints-assumptions.md`, each on a line that starts with its id (`- C-001: one region`,
+`- A-001: traffic stays under 100 rps`). Findings cite them as `constraint_ref`, and
+`/crucible status` lists the ids the plugin recognized. The file is optional: without ids in it,
+a constraint reference is taken as given.
+
+Ask for another requirement whenever you think of one: the Referee adds it while the loop runs,
+each agent is told of it at its next turn, and the design is not accepted until a review has seen
+it. A finished run is reopened first (`/crucible resume`).
 
 A run whose state file cannot be read is listed as `damaged`, with the reason, and shown so in the
 sidebar. The file is left as it is and nothing is written over it; move it aside to start a run

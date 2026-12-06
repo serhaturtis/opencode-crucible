@@ -3629,3 +3629,256 @@ test("a child session created in another directory is refused: it would have non
     await fs.rm(dir, { recursive: true, force: true })
   }
 }, 30_000)
+
+// A Referee about to write the constraints document read the plugin's source to learn how an id in
+// it is recognized. Each step below is something an agent had no way to learn at runtime.
+test("the constraints document: what the plugin recognizes is reported back at every step", async () => {
+  const { dir, hooks, call, j } = await harness()
+  try {
+    const started = j(await call("design_start", { system: "ids", brief: "b", slug: "ids", mode: "fast", requirements: [{ text: "r" }] }))
+    // Where the run lives, and how to write a constraint, before anything is written.
+    expect(started.design_dir).toBe("docs/design/ids")
+    expect(started.constraints).toMatchObject({ file: "docs/design/ids/02-constraints-assumptions.md", ids: [] })
+    expect(started.constraints.format).toContain("starting a line with it")
+    const file = path.join(dir, started.constraints.file)
+    await fs.writeFile(file, "# Constraints\n\n- C-001: no external calls on the request path (payloads are UTF-8)\n- A-001: one region\n")
+    // Whoever wrote the file reads back what the plugin made of it.
+    const status = j(await call("design_status", { slug: "ids" }))
+    expect(status.constraints).toEqual({ file: "docs/design/ids/02-constraints-assumptions.md", ids: ["C-001", "A-001"] })
+
+    await call("design_confirm_requirements", { slug: "ids" })
+    await call("design_respond", { slug: "ids", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await call("design_begin_round", { slug: "ids" })
+    // The Falsifier is given the ids it may cite, and the design's size as it stands on disk.
+    const handoff = j(await call("design_get_context", { slug: "ids", role: "falsifier" }))
+    expect(handoff.constraints).toMatchObject({ file: "02-constraints-assumptions.md", ids: ["C-001", "A-001"] })
+    const atRevision = (await readState(dir, "ids")).spec_lines
+    expect(handoff.spec).toEqual({ lines: atRevision, budget: 400 })
+    // The count is the files' own, not the last revision's: two lines added since are counted.
+    await fs.appendFile(path.join(dir, "docs", "design", "ids", "03-architecture.md"), "one\ntwo\n")
+    expect(j(await call("design_get_context", { slug: "ids", role: "architect" })).spec.lines).toBe(atRevision + 2)
+
+    const base = JSON.parse(findingsVerdict(1, ["F-001"]))
+    const verdict = (findings: any[], coverage: any = fullCov) => JSON.stringify({ ...base, findings, coverage })
+    const one = (over: any) => ({ ...base.findings[0], ...over })
+    // A refusal names what is accepted: the ids the document defines, the dimensions there are.
+    const invented = j(await call("design_submit_verdict", { slug: "ids", verdict_json: verdict([one({ requirement_ids: [], constraint_ref: "C-002" })]) }))
+    expect(invented.error).toBe("finding 'F-001' cites constraint 'C-002': 02-constraints-assumptions.md does not define 'C-002'. It defines C-001, A-001: cite one of those in constraint_ref, or cite a requirement with requirement_ids")
+    const misnamed = j(await call("design_submit_verdict", { slug: "ids", verdict_json: verdict([], { ...fullCov, examined: ["reliability"] }) }))
+    expect(misnamed.error).toContain("the dimension that covers it is 'failure'")
+    // An accepted verdict says which findings the plugin did not take as submitted, and why.
+    const accepted = j(
+      await call("design_submit_verdict", {
+        slug: "ids",
+        verdict_json: verdict([
+          one({ id: "F-001", requirement_ids: [], constraint_ref: "A-001" }),
+          one({ id: "F-002", requirement_ids: [] }),
+          one({ id: "F-003", evidence: { class: "executable", verification: "verified" } }),
+        ]),
+      }),
+    )
+    expect(accepted.ok).toBe(true)
+    expect(accepted.notes.map((n: any) => [n.id, n.status])).toEqual([["F-002", "rejected_noise"], ["F-003", "plausible"]])
+    expect(accepted.notes[1].note).toContain("downgraded: no recorded evidence artifact")
+    // Nothing to say about a verdict taken as it was submitted.
+    const st = await readState(dir, "ids")
+    expect(st.open_findings.find((f: any) => f.id === "F-001").status).toBe("binding")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("a subsystem's finding may cite its root's constraints", async () => {
+  const { dir, hooks, call, j } = await harness()
+  try {
+    await soloRoot(call, j, dir)
+    await call("design_decompose", { slug: "solo", decomposition_json: JSON.stringify(soloManifest) })
+    await fs.writeFile(path.join(dir, "docs", "design", "solo", "02-constraints-assumptions.md"), "- C-001: one region\n")
+    await fs.writeFile(path.join(dir, "docs", "design", "solo--svc", "02-constraints-assumptions.md"), "- A-001: the queue is durable\n")
+    await call("design_respond", { slug: "solo--svc", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await call("design_begin_round", { slug: "solo--svc" })
+    expect(j(await call("design_get_context", { slug: "solo--svc", role: "falsifier" })).constraints.ids).toEqual(["A-001", "C-001"])
+    const citing = (constraint_ref: string) => {
+      const v = JSON.parse(findingsVerdict(1, ["F-001"]))
+      v.findings[0] = { ...v.findings[0], requirement_ids: [], constraint_ref }
+      return JSON.stringify(v)
+    }
+    expect(j(await call("design_submit_verdict", { slug: "solo--svc", verdict_json: citing("C-002") })).error).toContain("It defines A-001, C-001")
+    expect(j(await call("design_submit_verdict", { slug: "solo--svc", verdict_json: citing("C-001") })).ok).toBe(true)
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("requirements added out of order land in id order, and a decision cannot supersede nothing", async () => {
+  const { dir, hooks, call, j } = await harness()
+  try {
+    await call("design_start", { system: "order", brief: "b", slug: "order", mode: "fast" })
+    // Calls made in parallel arrive in any order; with explicit ids the ledger still reads in order.
+    await Promise.all(["R-003", "R-001", "R-002"].map((id) => call("design_add_requirement", { slug: "order", id, text: `text of ${id}`, priority: "must" })))
+    expect((await readState(dir, "order")).requirements.items.map((r: any) => r.id)).toEqual(["R-001", "R-002", "R-003"])
+    const ledger = await fs.readFile(path.join(dir, "docs", "design", "order", "01-requirements.md"), "utf8")
+    expect(ledger.indexOf("R-001")).toBeLessThan(ledger.indexOf("R-002"))
+    expect(ledger.indexOf("R-002")).toBeLessThan(ledger.indexOf("R-003"))
+    expect(hooks.tools.design_add_requirement.description).toContain("in the order the calls arrive")
+
+    await call("design_confirm_requirements", { slug: "order" })
+    expect(j(await call("design_record_decision", { slug: "order", decision: "A" })).id).toBe("D-001")
+    const nothing = j(await call("design_record_decision", { slug: "order", decision: "B", supersedes: "D-009" }))
+    expect(nothing).toEqual({ ok: false, error: "supersedes 'D-009' names no recorded decision (D-001)." })
+    expect((await readState(dir, "order")).decisions.length).toBe(1)
+    expect(j(await call("design_record_decision", { slug: "order", decision: "B", supersedes: "D-001" })).ok).toBe(true)
+
+    // A terminal run takes no requirement, and the refusal says how to reopen it.
+    await call("design_stop", { slug: "order" })
+    const closed = j(await call("design_add_requirement", { slug: "order", text: "late", priority: "must" }))
+    expect(closed.error).toContain("this run is terminal (stopped)")
+    expect(closed.error).toContain("design_resume reopens it")
+    await call("design_resume", { slug: "order" })
+    expect(j(await call("design_add_requirement", { slug: "order", text: "late", priority: "must" })).id).toBe("R-004")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("a requirement added while a round is in flight is accepted and named to each agent at its next turn", async () => {
+  const { dir, client, hooks, call, j } = await harness()
+  try {
+    // Mid-round: the Architect's next dispatch names it.
+    await readyRun(call, "latea")
+    await call("design_respond", { slug: "latea", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await call("design_begin_round", { slug: "latea" })
+    const added = j(await call("design_add_requirement", { slug: "latea", text: "late must", priority: "must" }))
+    expect(added).toMatchObject({ ok: true, id: "R-002" })
+    expect(added.note).toContain("R-002 joined the ledger in round 1 (falsifying)")
+    expect(added.note).toContain("cannot be accepted until a Falsifier round that began after it has passed")
+    const st = await readState(dir, "latea")
+    expect(st.requirements.version).toBe(2)
+    expect(st.requirements.items[1].added).toMatchObject({ round: 1, version: 2 })
+    // The seed, added before confirmation, carries no marker.
+    expect(st.requirements.items[0].added).toBeUndefined()
+    expect(await fs.readFile(path.join(dir, "docs", "design", "latea", "01-requirements.md"), "utf8")).toContain("| R-002 | must | late must (added v2, round 1) |")
+    // The ledger is live: the round in flight may already cite it.
+    const v = JSON.parse(findingsVerdict(1, ["F-001"]))
+    v.findings[0].requirement_ids = ["R-002"]
+    expect(j(await call("design_submit_verdict", { slug: "latea", verdict_json: JSON.stringify(v) })).ok).toBe(true)
+    await call("design_dispatch", { slug: "latea" })
+    const architect = promptText(client.prompts[client.prompts.length - 1])
+    expect(architect).toContain("Role: architect")
+    expect(architect).toContain("NEW IN THE LEDGER: R-002")
+    expect(architect).toContain("This revision must meet it")
+
+    // Between confirmation and the first round: the first Falsifier is told, and nothing is held.
+    await readyRun(call, "lateb")
+    await call("design_respond", { slug: "lateb", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    const early = j(await call("design_add_requirement", { slug: "lateb", text: "late must", priority: "must" }))
+    expect(early.note).toContain("before the first round")
+    await call("design_dispatch", { slug: "lateb" })
+    const falsifier = promptText(client.prompts[client.prompts.length - 1])
+    expect(falsifier).toContain("Role: falsifier")
+    expect(falsifier).toContain("NEW IN THE LEDGER: no review has yet held the design to R-002, added to the ledger after it was confirmed")
+    expect(falsifier).not.toContain("VERIFICATION PASS")
+    // Before confirmation there is nothing to say: the ledger is still a draft.
+    await call("design_start", { system: "latec", brief: "b", slug: "latec", mode: "fast" })
+    expect(j(await call("design_add_requirement", { slug: "latec", text: "r", priority: "must" })).note).toBeUndefined()
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("an acceptance in the round a requirement arrived in waits for a review that has seen it", async () => {
+  for (const short of [false, true]) {
+    const { dir, client, hooks, call, j } = await harness()
+    try {
+      const slug = short ? "lshort" : "lmet"
+      await readyRun(call, slug) // fast: 3 rounds, k 2
+      await call("design_respond", { slug, response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+      // The run that falls short gets a first round with a finding, so that it is accepted at the budget.
+      const rounds = short ? [1, 2, 3] : [1, 2]
+      for (const r of rounds) {
+        await call("design_begin_round", { slug })
+        if (r === rounds.at(-1)) expect(j(await call("design_add_requirement", { slug, text: "late must", priority: "must" })).id).toBe("R-002")
+        const first = short && r === 1
+        await call("design_submit_verdict", { slug, verdict_json: first ? findingsVerdict(1, ["F-001"]) : cleanVerdict(r, fullCov) })
+        await call("design_respond", { slug, response_json: JSON.stringify({ round: r, responses: first ? [{ finding_id: "F-001", disposition: "fix" }] : [] }) })
+      }
+      // Two clean rounds converge; with the late requirement the run goes on instead.
+      let st = await readState(dir, slug)
+      expect(st.phase).toBe("designing")
+      expect(st.verify).toEqual({ target: "converged", ids: [], round: rounds.at(-1) })
+      await call("design_dispatch", { slug })
+      const last = promptText(client.prompts[client.prompts.length - 1])
+      expect(last).toContain("VERIFICATION PASS: the run is ready to be accepted, but no review has yet held the design to R-002")
+      expect(last).toContain(`after round ${rounds.at(-1)}'s review began`)
+      const round = rounds.length + 1
+      if (!short) {
+        expect(j(await call("design_submit_verdict", { slug, verdict_json: cleanVerdict(round, fullCov) })).ok).toBe(true)
+        expect((await readState(dir, slug)).phase).toBe("converged")
+      } else {
+        // The pass finds the design short of it, past the round budget.
+        const v = JSON.parse(findingsVerdict(round, ["F-002"]))
+        v.findings[0].requirement_ids = ["R-002"]
+        expect(j(await call("design_submit_verdict", { slug, verdict_json: JSON.stringify(v) })).ok).toBe(true)
+        st = await readState(dir, slug)
+        expect(st.phase).toBe("budget_stopped")
+        expect(st.stop_reason).toBe("late_requirement_open")
+      }
+    } finally {
+      await hooks.dispose?.()
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test("a decompose root reviews a late requirement before its hold opens", async () => {
+  const { dir, hooks, call, client, j } = await harness()
+  try {
+    await call("design_start", { system: "ldec", brief: "b", slug: "ldec", mode: "fast", decompose: true, decomposition: "confirm" })
+    await call("design_add_requirement", { slug: "ldec", text: "sys", priority: "must" })
+    await call("design_confirm_requirements", { slug: "ldec" })
+    await call("design_respond", { slug: "ldec", response_json: JSON.stringify({ round: 0, design_revision: "v1", responses: [] }) })
+    await fs.writeFile(path.join(dir, "docs", "design", "ldec", "decomposition.json"), JSON.stringify(twoSubManifest("ldec")))
+    await call("design_begin_round", { slug: "ldec" })
+    expect(j(await call("design_add_requirement", { slug: "ldec", text: "late could", priority: "could" })).id).toBe("R-002")
+    await call("design_submit_verdict", { slug: "ldec", verdict_json: cleanVerdict(1, fullCov) })
+    await call("design_respond", { slug: "ldec", response_json: JSON.stringify({ round: 1, responses: [] }) })
+    // The board is clean, but subsystems would be designed on a root nobody held to R-002.
+    const s = await readState(dir, "ldec")
+    expect(s.phase).toBe("designing")
+    expect(s.verify).toEqual({ target: "awaiting_decomposition", ids: [], round: 1 })
+    expect(s.subsystems.length).toBe(0)
+    await call("design_dispatch", { slug: "ldec" })
+    const last = promptText(client.prompts[client.prompts.length - 1])
+    expect(last).toContain("VERIFICATION PASS: the run is ready to split into subsystems, but no review has yet held the design to R-002")
+    expect(j(await call("design_submit_verdict", { slug: "ldec", verdict_json: cleanVerdict(2, fullCov) })).ok).toBe(true)
+    expect((await readState(dir, "ldec")).phase).toBe("awaiting_decomposition")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("what the agents are given never sends them to the plugin's source", async () => {
+  const { dir, hooks, call } = await harness()
+  try {
+    const protocol = String(await call("design_protocol", {}))
+    // No file or function of the plugin is named: each used to read as a place to look a rule up.
+    expect(protocol.match(/\b(?:core|server|tools|scheduler|guards)\.ts\b|pumpChildren|childrenGate/g)).toBeNull()
+    expect(protocol).toContain("This is the whole contract")
+    expect(protocol).toContain("## Constraints and assumptions")
+    expect(protocol).toContain("The document defines an id by starting a line with it")
+    expect(protocol).toContain("keeps a turn's last 20 commands")
+    expect(protocol).toContain("`failure` covers `reliability` findings")
+    for (const role of ["architect", "falsifier"]) expect(hooks.agents[role].system).toContain("Never read the plugin's source code")
+    expect(hooks.agents.falsifier.system).toContain("constraints.ids")
+    // Evidence is matched to a command the agent ran: the tool says how, and what it keeps.
+    expect(hooks.tools.design_record_evidence.input.properties.command.description).toContain("omit it to record the command run last")
+  } finally {
+    await hooks.dispose?.()
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})

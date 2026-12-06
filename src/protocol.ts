@@ -1,12 +1,29 @@
 // The agent-facing operational contract, defined in code so it versions with the enforcement.
+// Where a rule has a constant behind it, the text is built from that constant.
+import { CONSTRAINTS_FILE, CONSTRAINT_FORMAT, DIMENSION_CATEGORIES, REQUIRED_DIMENSIONS } from "./core.ts"
+import { SHELL_RUNS_KEPT } from "./server/state"
+
+// Each coverage dimension with the finding categories it covers, where the names differ.
+const DIMENSIONS_COVER = REQUIRED_DIMENSIONS.filter((d) => DIMENSION_CATEGORIES[d].join() !== d)
+  .map((d) => `\`${d}\` covers \`${DIMENSION_CATEGORIES[d].join("`, `")}\` findings`)
+  .join("; ")
+
 export const PROTOCOL = `# Crucible Protocol
 
 Operational contract for the Crucible adversarial design loop. The injected
 \`architect\` and \`falsifier\` agents follow this document; the \`crucible\` Referee
-runs the loop. The process is enforced by the plugin
-(\`server.ts\`, with the pure rules in \`core.ts\`); agents act through the
+runs the loop. The plugin enforces the process; agents act through the
 \`design_*\` tools, which own all state. Agents must not write state files
 directly.
+
+**This is the whole contract.** Every rule the plugin enforces is stated in this
+document, in a tool's description, in the hand-off (\`design_get_context\`) or
+\`design_status\`, or in the refusal itself: a refused call says what was wrong and
+what is accepted, and it changes nothing, so correct the call and make it again.
+Never read the plugin's source code to find out how something is recognized or
+checked. If a refusal does not tell you what would be accepted, that is a defect
+of the plugin: say so (the Architect and Falsifier in their summary, the Referee
+to the user) instead of digging for the answer.
 
 ## Roles
 
@@ -50,7 +67,7 @@ silent past the window is aborted and retried once, then the run stops with
 docs/design/<slug>/
   00-brief.md            (plugin)
   01-requirements.md     (plugin, from the ledger)
-  02-constraints-assumptions.md
+  02-constraints-assumptions.md   (optional; see Constraints and assumptions)
   03-architecture.md
   04-decisions.md
   05-risks.md
@@ -104,8 +121,8 @@ The \`design_*\` tools are the only write path:
 \`design_stop\`, \`design_config\`.
 
 Agents load this document with the \`design_protocol\` tool on their first
-dispatch; it is defined in the plugin code, so it always matches the running
-version.
+dispatch; the running plugin serves it, so it always matches the rules in force.
+Load it again whenever it is no longer in your context (after a compaction).
 
 ### Decomposition (large systems)
 
@@ -120,7 +137,7 @@ confirm (the default \`confirm\`, presented by the Referee with the question too
 \`design_decompose\` ingests the manifest (passing \`decomposition_json\`, or omitting
 it to read the written file) and creates one **subsystem run** per entry.
 Each subsystem is an ordinary run with \`parent_slug\`, a \`namespace\`, its own
-budget and namespaced ids; \`pumpChildren\` dispatches ready children in dependency
+budget and namespaced ids; the plugin dispatches ready subsystems in dependency
 order. The accepted manifest is persisted as
 \`docs/design/<root>/decomposition.json\` for auditability, and a subsystem
 inherits the root's budget tier unless the manifest names a \`mode\`. The root's
@@ -145,7 +162,7 @@ run holds in \`awaiting_decomposition\`. So editing \`decomposition.json\` and c
 \`design_status\` refreshes the reported \`ready\`/\`error\` state — no extra round is
 needed to clear a stale error.
 
-The root's \`childrenGate\` (\`pending\` → \`waiting\` → \`ready\`/\`failed\`) accepts only
+The root accepts only
 when required children are \`converged\`/\`accepted_with_reservations\`; a required
 child that terminates unaccepted makes the root terminal \`blocked\`. A root
 finding carrying \`subsystem_ref\` blocks that child
@@ -165,15 +182,46 @@ a terminal root never restarts a subsystem. A plain run is unchanged.
 ## Bootstrap and elicitation
 
 1. \`design_start\` creates the run directory and \`00-brief.md\`.
-2. Add requirements with \`design_add_requirement\` (stable ids \`R-001\`, priority
-   \`must | should | could | wont\`, acceptance criteria). The plugin writes
-   \`01-requirements.md\` from the ledger.
-3. Record hard constraints and assumptions in \`02-constraints-assumptions.md\`.
+2. Seed the requirements through \`design_start\`'s \`requirements\` (ids follow the
+   array's order), or add them with \`design_add_requirement\` (stable ids \`R-001\`,
+   priority \`must | should | could | wont\`, acceptance criteria). Without an \`id\`,
+   ids are assigned in the order the calls arrive, so add several one after
+   another, not in parallel. The plugin writes \`01-requirements.md\` from the
+   ledger, in id order.
+3. If the user gave hard constraints or assumptions that are not requirements,
+   write them to \`${CONSTRAINTS_FILE}\` in the run directory (\`design_dir\` in
+   \`design_start\`'s result), each under an id (next section). Skip the file when
+   there are none.
 4. Present the ledger and ask the user to confirm. Do not dispatch the loop
    until confirmed.
 5. \`design_confirm_requirements\` freezes the ledger and moves to \`designing\`.
 6. \`design_dispatch\` starts the loop; the Architect first produces revision
    \`v1\`, then round 1 reviews it.
+
+## Constraints and assumptions
+
+\`${CONSTRAINTS_FILE}\` is optional. It holds what bounds the design without
+being a requirement: the user's hard constraints (platform, budget, compliance,
+what must not change) and the assumptions the design rests on. The Referee writes
+the user's constraints before the ledger is confirmed; the Architect may add
+assumptions as it designs; the Falsifier never edits it.
+
+A finding cites one with \`constraint_ref\`, instead of or next to
+\`requirement_ids\`. ${CONSTRAINT_FORMAT}
+An id that only appears inside a sentence is mentioned, not defined.
+
+How a \`constraint_ref\` is checked:
+
+- The file is absent, or defines no id: there is nothing to check against, and
+  the reference is taken as given.
+- Otherwise every id the reference names must stand in the file, exactly
+  (\`C-1\` is not \`C-10\`), and a reference that names no id must quote the file's
+  own words (case and line breaks aside).
+- A subsystem's finding may also cite its root's constraints.
+
+The ids the plugin recognizes right now are listed as \`constraints.ids\` in the
+hand-off, in \`design_status\` and in \`design_start\`'s result, so whoever writes the
+file can see what it defined; a refused citation lists them too.
 
 ## Severity and categories
 
@@ -204,7 +252,9 @@ recorded artifact is **downgraded to \`hypothesis\`** and will not gate
 convergence. Evidence of class \`executable\` or \`model_checked\` recorded by a dispatched agent is
 taken from a bash command that agent actually ran in the current turn: run it
 with the shell tool, then call \`design_record_evidence\` with the same
-\`command\`; the plugin records the captured output and exit code and ignores
+\`command\`, character for character (or omit \`command\` to record the command run
+last). The plugin keeps a turn's last ${SHELL_RUNS_KEPT} commands, so record a check right after
+running it. The plugin records the captured output and exit code and ignores
 typed-in ones; and such a claim cannot cite an \`authoritative\` record, which is typed in by
 its recorder. Run the check on its own: not piped into another command, not inside a command
 substitution or a shell script, not followed by anything on a new line or before a status print
@@ -234,8 +284,8 @@ pipe's last stage). Only
 not gate. A finding with no \`requirement_ids\`/\`constraint_ref\` or no
 \`artifact_ref\` is rejected as noise, and a citation must be real: every cited
 requirement id must exist in the run's ledger (a subsystem may also cite its
-parent's); a cited constraint id must be one the run's
-\`02-constraints-assumptions.md\` defines, when it defines any; and \`artifact_ref\`
+parent's); a \`constraint_ref\` must resolve against \`${CONSTRAINTS_FILE}\`
+(see Constraints and assumptions); and \`artifact_ref\`
 must name a file that exists (\`03-architecture.md#section\`; \`§2\`, several files
 joined by \`;\`, and files without an extension are fine). A \`subsystem_ref\` must
 name a subsystem of the run. A verdict citing anything else is refused with the
@@ -266,6 +316,7 @@ reason.
       "constraint_ref": "C-003",
       "artifact_ref": "03-architecture.md#section",
       "suggested_direction": "optional",
+      "subsystem_ref": "optional, on a decompose root: the name or namespace of the subsystem that must change (the hand-off's subsystems)",
       "action": "open | needs_adjudication"
     }
   ],
@@ -282,8 +333,14 @@ Submit it with \`design_submit_verdict\` (\`verdict_json\`); the plugin persists
 to \`.crucible/verdicts/round-<NN>.json\`. One verdict per round: a later submit in
 the same round returns \`already\` and is ignored. Record every check before you submit, and
 end your turn once it is accepted: work done after it counts for nothing. \`round\` and
-\`design_revision\` are checked; \`verdict\`, \`summary\` and \`dimensions\` are
-yours to state and are not validated. \`design_record_evidence\` is refused
+\`design_revision\` are checked; \`verdict\`, \`summary\`, \`coverage.dimensions\` and
+\`coverage.gaps\` are yours to state and are not validated (the plugin computes the
+gaps from \`coverage.examined\`). \`coverage.examined\` may name only the
+dimensions in the schema above (${REQUIRED_DIMENSIONS.join(", ")}); a finding category is not a dimension
+(${DIMENSIONS_COVER}), and any other name is refused. A refused verdict
+lists every problem at once, each with what is accepted. An accepted one returns
+\`notes\`: an entry, with the reason, for each finding the plugin downgraded to a
+hypothesis, rejected as noise, or made advisory. \`design_record_evidence\` is refused
 before a run is confirmed or after it is terminal. Append a short human summary plus the
 findings to \`07-review-log.md\`.
 
@@ -302,6 +359,7 @@ findings to \`07-review-log.md\`.
       "refutation_evidence": {
         "class": "executable | authoritative | model_checked | structured_argument",
         "verification": "verified",
+        "artifact_id": "E-002 (required for executable/model_checked: a check you recorded this round)",
         "detail": "..."
       }
     }
@@ -354,6 +412,7 @@ Every finding ends as one of these; the plugin never silently drops one.
 
 - The ledger is the source of truth but is **amendable**.
 - A ruling that changes what a requirement says should be followed by \`design_amend_requirement\`, which bumps the version and keeps the old text in its history.
+- The Referee may add a requirement in any phase of a live run (\`design_add_requirement\`). One that joins the ledger after confirmation carries \`added\` (the round it arrived in and the ledger version). An agent whose turn is in flight may not have it, so the next dispatch of each role names it: the Architect's next revision must meet it, and the Falsifier checks the design against it. A design is never accepted in the round such a requirement arrived in: the acceptance waits for a verification pass (below). A terminal run takes no requirement until \`design_resume\` reopens it.
 - The Falsifier may cite existing IDs and may file \`requirement_gap\` findings,
   which are put to the user after the Architect's answer unless that answer
   settles them. List pending escalations with \`design_escalations\`
@@ -388,13 +447,16 @@ Every finding ends as one of these; the plugin never silently drops one.
   risk" / "Reopen" / "Leave for now") and then call \`design_decide\` for the
   chosen action — describing the choices in text is not sufficient. A subsystem
   escalation is raised through its root's session.
-- The ledger is frozen only after explicit user confirmation; later amendments
-  bump \`version\`.
+- The ledger is frozen only after explicit user confirmation; later additions and
+  amendments bump \`version\`.
 
 ## Decision ledger rules
 
 - Record decisions with \`design_record_decision\` (or a \`decisions\` array in the
-  response). Extra ids (\`D-###\`) are assigned automatically.
+  response). Extra ids (\`D-###\`) are assigned automatically. Every entry needs
+  its \`decision\` text, and a \`supersedes\` must name a recorded decision (or one
+  given an \`id\` in the same array): an entry that has neither is refused, not
+  skipped.
 - Recording with an id that already exists updates that entry in place (idempotent
   by id), so a decision may be amended after it was first recorded.
 - To reverse a settled decision, record a new one with \`supersedes\` set to the
@@ -412,7 +474,7 @@ findings it answers, the Falsifier can re-check a rebuttal.
 ## Coverage-over-testability
 
 The plugin maintains a coverage matrix across the dimensions in the verdict
-schema, counting those examined in the last \`k\` rounds (since integration began,
+schema (the hand-off's \`coverage.required\` lists the ones this run must cover), counting those examined in the last \`k\` rounds (since integration began,
 for decompose roots), not ever. The Falsifier lists in \`coverage.examined\` what
 it examined this round. Convergence requires a complete matrix regardless of which dimensions
 are easy to test. Argument-class findings stay visible even when they cannot be
@@ -434,9 +496,13 @@ and decisions, and must not add mechanism no requirement demands; a finding that
 asks for disproportionate complexity should be \`simplify\`d or \`wont_fix\`ed
 rather than satisfied with more machinery. The Falsifier must weigh a finding's
 value against the complexity of fixing it, and the spec-size budget
-(\`fast\` 400, \`standard\` 1500, \`deep\` 4000 lines over \`00\`–\`06\`) gates
+(\`fast\` 400, \`standard\` 1500, \`deep\` 4000, \`exhaustive\` 8000 lines) gates
 convergence — an over-budget design cannot converge or be accepted, so the loop
-must shrink it.
+must shrink it. The budget counts the lines of every Markdown file in the run
+directory, subdirectories included, except \`07-review-log.md\` and
+\`08-open-issues.md\`: the brief and the requirements count, and so does any extra
+\`.md\` the Architect adds. The hand-off's \`spec\` gives the count as the files
+stand and the budget; \`design_respond\` returns it for the new revision.
 
 \`accepted_with_reservations\` when nothing gates (zero binding blockers, majors
 within threshold, coverage complete) and the critic has settled to one new
@@ -448,7 +514,7 @@ Requiring the count to settle at one (rather than merely "at most one", which a
 zero-finding round would also satisfy) avoids accepting during early
 exploration, and leaves a run that has gone quiet to converge instead. A run also ends \`accepted_with_reservations\` when the last \`k\` rounds found only minors (no blocker or major findings), and those minors become the reservations; quiet rounds with no findings still wait for the Falsifier's self-certification.
 
-**Verification pass.** When an acceptance (\`converged\` or \`accepted_with_reservations\`), or a decompose root's entry into \`awaiting_decomposition\`, would rest on blocker/major findings that the Architect closed in that same round with \`fix\` or \`simplify\`, the plugin first runs one more Falsifier round (even past the round budget) to check those fixes. The dispatch lists them. The Falsifier re-raises any fix that does not hold, by its same id with evidence recorded this round. If no binding blocker/major remains after that verdict, the acceptance stands (or the decomposition hold opens) without another Architect turn. Otherwise the run continues as a normal round if it is within budget, or ends \`budget_stopped\` (\`stop_reason: fix_not_verified\`).
+**Verification pass.** When an acceptance (\`converged\` or \`accepted_with_reservations\`), or a decompose root's entry into \`awaiting_decomposition\`, would rest on something no Falsifier has attacked, the plugin first runs one more Falsifier round (even past the round budget). Two things call for it: blocker/major findings that the Architect closed in that same round with \`fix\` or \`simplify\`, and a requirement added to the ledger after that round began. The dispatch lists both. The Falsifier re-raises any fix that does not hold, by its same id with evidence recorded this round, and raises a finding citing a new requirement wherever the design does not meet it. If the board is clean after that verdict (no gating blocker, majors within the threshold, coverage complete), the acceptance stands (or the decomposition hold opens) without another Architect turn; a requirement added during the pass itself asks for one more. Otherwise the run continues as a normal round if it is within budget, or ends \`budget_stopped\` (\`stop_reason: fix_not_verified\`, or \`late_requirement_open\` when the pass was run for a requirement alone).
 
 Budget tiers (\`mode\`), all using one reused child session per role:
 
@@ -483,7 +549,7 @@ outcome continues into a fresh round).
   (it writes \`07-review-log.md\`, and scripts in the run's scratch directory),
   and the Architect never edits the brief, requirements, review log, or open
   issues.
-- Dispatched agents (the Architect and Falsifier) write files only inside their own run directory (the working directory in their dispatch); scratch files may go under opencode's temp directory (e.g. /tmp/opencode). The plugin refuses edits anywhere else in the project.
+- Dispatched agents (the Architect and Falsifier) write files only inside their own run directory (the working directory in their dispatch); scratch files go in the run's scratch directory (\`scratch_dir\` in the hand-off, \`$CRUCIBLE_SCRATCH\` in the shell). The plugin refuses edits anywhere else in the project.
 - Dispatched agents may use only read-only git (status, log, diff, show, blame,
   grep, …), and a read-only subcommand made to run a program or write a file
   (\`git grep --open-files-in-pager\`, \`--output\`, a \`-c\` setting that executes)

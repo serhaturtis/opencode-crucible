@@ -11,6 +11,9 @@ import {
   childrenGate,
   citesConstraint,
   classifyFinding,
+  constraintIds,
+  constraintProblem,
+  CONSTRAINT_FORMAT,
   countNewGate,
   DECISION_WINDOW,
   decidePhase,
@@ -39,6 +42,7 @@ import {
   presetBudgets,
   recentlyExamined,
   recordRound,
+  requirementsAddedSince,
   recoverExit,
   refreshCoverage,
   removeEscalation,
@@ -54,8 +58,10 @@ import {
   summarize,
   traceabilityGaps,
   unbackedReason,
+  unreviewedRequirements,
   unverifiedFixes,
   upsertDecisions,
+  verdictNotes,
   verdictProblems,
   withdrawStaleEscalations,
   withinDir,
@@ -1758,6 +1764,87 @@ describe("verification pass", () => {
   })
 })
 
+describe("a requirement added after a round began holds an acceptance for one review", () => {
+  const late = (round: number, id = "R-002") => ({ id, text: "late", priority: "must", acceptance: "", added: { round, version: 2, at: "t" } })
+
+  test("it is unreviewed until a round begins after it; the seed carries no marker", () => {
+    const s = readyState()
+    s.round = 2
+    s.requirements.items.push(late(2))
+    expect(unreviewedRequirements(s)).toEqual(["R-002"])
+    expect(requirementsAddedSince(s, 0)).toEqual(["R-002"])
+    expect(requirementsAddedSince(s, 3)).toEqual([])
+    beginRound(s)
+    expect(s.round).toBe(3)
+    expect(unreviewedRequirements(s)).toEqual([])
+  })
+
+  test("an acceptance in the round it arrived in waits, though there is no fix to verify", () => {
+    const s = readyState()
+    s.round = 2
+    s.requirements.items.push(late(2))
+    expect(gateAcceptance(s, "converged")).toBe("designing")
+    expect(s.verify).toEqual({ target: "converged", ids: [], round: 2 })
+    // A stop is not an acceptance: nothing to hold.
+    expect(gateAcceptance(s, "budget_stopped")).toBe("budget_stopped")
+    expect(s.verify).toBeNull()
+    // Added a round earlier, this round's Falsifier began with it.
+    s.requirements.items[1].added.round = 1
+    expect(gateAcceptance(s, "converged")).toBe("converged")
+  })
+
+  test("a round that would converge is held, and a clean pass then accepts", () => {
+    const s = readyState()
+    s.round = 1
+    runRound(s, verdict({ round: 1, verdict: "accepted", no_new_falsifiable_claim: true }))
+    s.round = 2
+    const held = readyState()
+    held.round = 1
+    runRound(held, verdict({ round: 1, verdict: "accepted", no_new_falsifiable_claim: true }))
+    held.round = 2
+    held.requirements.items.push(late(2))
+    runRound(s, verdict({ round: 2, verdict: "accepted", no_new_falsifiable_claim: true }))
+    runRound(held, verdict({ round: 2, verdict: "accepted", no_new_falsifiable_claim: true }))
+    // The same two rounds, with and without the late requirement.
+    expect(s.phase).toBe("converged")
+    expect(held.phase).toBe("designing")
+    expect(held.verify).toEqual({ target: "converged", ids: [], round: 2 })
+    expect(verifyClean(held)).toBe("converged")
+    expect(held.verify).toBeNull()
+  })
+
+  test("a requirement added during the pass itself asks for one more", () => {
+    const s = readyState()
+    s.round = 2
+    s.requirements.items.push(late(2))
+    gateAcceptance(s, "accepted_with_reservations")
+    s.requirements.items.push(late(3, "R-003"))
+    expect(verifyClean(s)).toBe("designing")
+    expect(s.verify).toEqual({ target: "accepted_with_reservations", ids: [], round: 3 })
+    expect(verifyClean(s)).toBe("accepted_with_reservations")
+  })
+
+  test("a pass that finds the design short of it sends the run on, or stops it past the budget", () => {
+    const s = readyState("fast", 5)
+    s.round = 2
+    s.requirements.items.push(late(2))
+    gateAcceptance(s, "converged")
+    s.round = 3
+    s.verdicts[3] = verdict({ round: 3, findings: [finding({ id: "F-9", requirement_ids: ["R-002"] })] })
+    applyValidation(s, 3, s.verdicts[3], null)
+    expect(settleVerification(s)).toBe("responding")
+    expect(s.verify).toBeNull()
+    const over = readyState("fast", 2)
+    over.round = 2
+    over.requirements.items.push(late(2))
+    gateAcceptance(over, "converged")
+    over.round = 3
+    over.verdicts[3] = verdict({ round: 3, findings: [finding({ id: "F-9", requirement_ids: ["R-002"] })] })
+    applyValidation(over, 3, over.verdicts[3], null)
+    expect(settleVerification(over)).toBe("budget_stopped")
+  })
+})
+
 describe("recentlyExamined", () => {
   test("unions coverage.examined over (max(base, round - k), round]", () => {
     const s = newState("probe", "Probe", "sess-1")
@@ -1983,8 +2070,8 @@ describe("gate hardening: citations must be real", () => {
     expect(citesConstraint("# Notes\nno ids here", "C-999")).toBe(true)
     const s = inReview()
     const invented = verdict({ findings: [finding({ requirement_ids: [], constraint_ref: "C-999" })] })
-    expect(verdictProblems(s, invented, { constraintExists: (ref) => citesConstraint(doc, ref) }).some((p) => p.includes("cites constraint 'C-999'"))).toBe(true)
-    expect(verdictProblems(s, verdict({ findings: [finding({ requirement_ids: [], constraint_ref: "C-001" })] }), { constraintExists: (ref) => citesConstraint(doc, ref) })).toEqual([])
+    expect(verdictProblems(s, invented, { constraints: doc }).some((p) => p.includes("cites constraint 'C-999'"))).toBe(true)
+    expect(verdictProblems(s, verdict({ findings: [finding({ requirement_ids: [], constraint_ref: "C-001" })] }), { constraints: doc })).toEqual([])
     // A blank constraint is not a citation at all.
     expect(isCited({ requirement_ids: [], constraint_ref: "   " })).toBe(false)
     expect(isCited({ requirement_ids: [], constraint_ref: 42 })).toBe(false)
@@ -2519,5 +2606,125 @@ describe("open issues: what the final revision fixed after the last verdict", ()
     // A run still going has no final revision.
     s.phase = "designing"
     expect(renderOpenIssues(s)).not.toContain("fixed in v5 after it was filed")
+  })
+})
+
+// A Referee about to write the constraints document went to read the plugin's source: nothing it
+// was given said how an id there is recognized. These pin what the agents are now told, and that
+// what they are told is what is enforced.
+describe("runtime contract: what an agent is told is what is enforced", () => {
+  test("a constraints document defines an id by starting a line with it", () => {
+    const doc = [
+      "# Constraints and assumptions",
+      "",
+      "- C-001: no external calls on the request path (see R-004)",
+      "* **C-002** payloads are UTF-8",
+      "1. C-003 one region",
+      "### A-001 Traffic stays under 100 rps",
+      "| A-002 | the queue is durable |",
+      "> NFR-3: p99 under 200 ms",
+      "`C-004`: no new runtime dependencies",
+      "Hashing uses SHA-256, as RFC-6234 has it.",
+    ].join("\n")
+    expect(constraintIds(doc)).toEqual(["C-001", "C-002", "C-003", "A-001", "A-002", "NFR-3", "C-004"])
+    // Every form the stated format names is one the parser takes.
+    for (const example of CONSTRAINT_FORMAT.match(/`[^`]+`/g) || []) expect(constraintIds(example.slice(1, -1)).length).toBe(1)
+    expect(constraintIds(null)).toEqual([])
+    expect(constraintIds("prose only, in UTF-8")).toEqual([])
+  })
+
+  test("an id-shaped word in a prose document does not switch the citation check on", () => {
+    // `UTF-8` used to count as a defined id, and every paraphrased reference was then refused.
+    const prose = "# Constraints\n\n- All payloads are UTF-8.\n- Single region only.\n"
+    expect(constraintProblem(prose, "single-region constraint")).toBeNull()
+    expect(constraintProblem(prose, "C-999")).toBeNull()
+  })
+
+  test("a refused constraint citation says what the document defines", () => {
+    const doc = "# Constraints\n\n- C-001: single region, with\n  no failover (see R-004)\n- A-003: payloads are UTF-8\n"
+    const invented = constraintProblem(doc, "C-999")
+    expect(invented).toContain("does not define 'C-999'")
+    expect(invented).toContain("It defines C-001, A-003")
+    expect(constraintProblem(doc, "C-001; C-002")).toContain("'C-002'")
+    // An id the document mentions passes, as before: only an id that is nowhere in it is invented.
+    expect(constraintProblem(doc, "C-001 (R-004, UTF-8)")).toBeNull()
+    // A reference without an id quotes the document, give or take case and line breaks.
+    expect(constraintProblem(doc, "Single region, with no failover")).toBeNull()
+    const paraphrase = constraintProblem(doc, "the single-region rule")
+    expect(paraphrase).toContain("names no constraint id and is not a quote")
+    expect(paraphrase).toContain("It defines C-001, A-003")
+    const s = inReview()
+    const problems = verdictProblems(s, verdict({ findings: [finding({ requirement_ids: [], constraint_ref: "C-999" })] }), { constraints: doc })
+    expect(problems).toEqual([expect.stringContaining("finding 'F-001' cites constraint 'C-999': 02-constraints-assumptions.md does not define 'C-999'. It defines C-001, A-003")])
+  })
+
+  test("the hand-off lists the constraint ids that can be cited, and the design's size", () => {
+    const s = inReview()
+    s.spec_lines = 120
+    const none = handoff(s, "falsifier")
+    expect(none.constraints).toMatchObject({ file: "02-constraints-assumptions.md", ids: [] })
+    expect(none.constraints.rule).toContain("taken as given")
+    const some = handoff(s, "falsifier", { constraintIds: ["C-001", "A-003"], specLines: 140 })
+    expect(some.constraints.ids).toEqual(["C-001", "A-003"])
+    expect(some.constraints.rule).toContain("must stand in the file, which defines these")
+    expect(none.spec).toEqual({ lines: 120, budget: 400 })
+    expect(some.spec).toEqual({ lines: 140, budget: 400 })
+  })
+
+  test("a coverage name that is not a dimension is refused while the verdict can still be fixed", () => {
+    const s = inReview()
+    const named = (examined: string[]) => verdictProblems(s, verdict({ coverage: { dimensions: [], examined, gaps: [] } }))
+    expect(named(["requirements", "failure"])).toEqual([])
+    const reliability = named(["security", "reliability"])
+    expect(reliability.length).toBe(1)
+    expect(reliability[0]).toContain("names 'reliability', which is not a coverage dimension (requirements|security|scale|cost|operability|failure|data|evolvability)")
+    expect(reliability[0]).toContain("the dimension that covers it is 'failure'")
+    expect(named(["performance"])[0]).not.toContain("the dimension that covers it")
+  })
+
+  test("an accepted verdict says what the plugin made of a finding it changed", () => {
+    const s = inReview()
+    s.domains = ["security"]
+    s.evidence = [{ id: "E-001", class: "executable", command: "true", exit_code: 0, captured: true, round: 1, recorded_by: "architect" }]
+    const v = verdict({
+      findings: [
+        finding({ id: "F-001", evidence: { class: "executable", verification: "verified", artifact_id: "E-001" }, category: "other" }),
+        finding({ id: "F-002", requirement_ids: [], category: "other" }),
+        finding({ id: "F-003", artifact_ref: "", category: "other" }),
+        finding({ id: "F-004", category: "cost", evidence: { class: "structured_argument", verification: "supported" } }),
+        finding({ id: "F-005", category: "other", evidence: { class: "authoritative", verification: "verified" } }),
+      ],
+    })
+    downgradeUnbackedEvidence(s, v)
+    applyValidation(s, 1, v, null)
+    const notes = verdictNotes(s, v)
+    expect(notes.map((n) => n.id)).toEqual(["F-001", "F-002", "F-003", "F-004"])
+    expect(notes[0].note).toContain("downgraded: E-001 was recorded by the architect")
+    expect(notes[0].note).toContain("re-raise it next round under the same id")
+    expect(notes[1]).toMatchObject({ status: "rejected_noise", note: expect.stringContaining("cites no requirement") })
+    expect(notes[2]).toMatchObject({ status: "rejected_noise", note: expect.stringContaining("no artifact_ref") })
+    expect(notes[3]).toMatchObject({ status: "advisory", note: expect.stringContaining("outside this run's domains (security)") })
+  })
+
+  test("a decision a response would have dropped is refused instead", () => {
+    const s = readyState()
+    upsertDecisions(s, [{ decision: "A" }])
+    const problems = (decisions: any[]) => responseProblems(s, { round: 0, responses: [], decisions }, true)
+    expect(problems([{ decision: "B", supersedes: "D-001" }])).toEqual([])
+    // One given an id in the same array can be superseded by a later entry of it.
+    expect(problems([{ id: "D-007", decision: "B" }, { decision: "C", supersedes: "D-007" }])).toEqual([])
+    expect(problems([{ id: "D-001", rationale: "more" }])[0]).toContain("decision 'D-001' has no decision text")
+    expect(problems([{ decision: "B", supersedes: "D-099" }])[0]).toContain("supersedes 'D-099', which names no recorded decision (D-001)")
+  })
+
+  test("a manifest problem names what would be accepted", () => {
+    const manifest = {
+      version: 1,
+      subsystems: [{ name: "svc", namespace: "svc", domains: ["reliability"], requirements: [{ id: "svc-R-001", system_reqs: ["R-001"] }] }],
+      traceability: [{ system_req: "R-001", subsystems: ["svc"], subsystem_reqs: ["svc-R-001"] }],
+    }
+    const problems = manifestProblems(manifest, ["R-001"]).join("\n")
+    expect(problems).toContain("namespace must be an uppercase token: a capital letter, then capitals or digits (AUTH, DB2), not 'svc'")
+    expect(problems).toContain("unknown domain 'reliability' (requirements|security|scale|cost|operability|failure|data|evolvability)")
   })
 })

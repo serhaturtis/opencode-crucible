@@ -184,6 +184,6 @@ export async function compactionContext(dir: string, event: any): Promise<void> 
   const open = state.open_findings.filter((f: any) => !isSettled(f)).map((f: any) => f.id)
   event.system.push({
     type: "text",
-    text: `Crucible run '${slug}' (${state.system})${role ? `, you are its ${role}` : ""}: phase=${state.phase}, round=${state.round}, revision=${state.design_revision}, design_dir=${relDesignDir(dir, slug)}, coverage_gaps=[${state.coverage.gaps.join(", ")}], open_findings=[${open.join(", ")}]. Keep this run active; do not re-elicit requirements after compaction.`,
+    text: `Crucible run '${slug}' (${state.system})${role ? `, you are its ${role}` : ""}: phase=${state.phase}, round=${state.round}, revision=${state.design_revision}, design_dir=${relDesignDir(dir, slug)}, coverage_gaps=[${state.coverage.gaps.join(", ")}], open_findings=[${open.join(", ")}]. Keep this run active; do not re-elicit requirements after compaction. The protocol's schemas and rules may not survive this compaction: call design_protocol again before your next design_* call if they are no longer in your context, rather than working from memory or from the plugin's source.`,
   })
 }

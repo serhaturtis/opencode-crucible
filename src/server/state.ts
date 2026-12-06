@@ -17,6 +17,10 @@ const HEARTBEAT_PERSIST_MS = 60 * 1000
 // The most of one shell call's output held for evidence (the host truncates tool output well below this).
 export const SHELL_OUTPUT_CAP = 256 * 1024
 
+// How many of a session's most recent shell runs are held for evidence. A command older than that
+// can no longer be recorded, which the tool and the protocol say.
+export const SHELL_RUNS_KEPT = 20
+
 // Identical shell calls a dispatched agent may make in one turn before the repeat is refused.
 export const MAX_IDENTICAL_SHELL_CALLS = 3
 
